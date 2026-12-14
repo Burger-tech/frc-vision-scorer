@@ -123,6 +123,14 @@ def test_new_replay_recorder_follows_the_knob():
     assert rec.record_video is False and job._replay_draw_list is True
 
 
+def test_headless_records_metadata_only_and_never_renders():
+    job = app_mod.InferenceJob.__new__(app_mod.InferenceJob)
+    for post in (False, True):
+        job.config = SimpleNamespace(hud_post_render=post, headless=True)
+        rec = job._new_replay_recorder()
+        assert rec.record_video is False and job._replay_draw_list is False
+
+
 def test_hud_static_is_json_ready():
     job, _kw = scene()
     job.overhead_height = 240

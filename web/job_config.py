@@ -1573,6 +1573,14 @@ KNOBS = [
     # final (window) labels, not the live ones. HUD_POST_RENDER=0 to disable.
     Knob("hud_post_render", "HUD_POST_RENDER", bool, True,
          section="Streaming & output"),
+    # Headless jobs (Resonance fork): nobody watches a rented GPU's job, so no
+    # HUD is drawn, no picture frames go out on the websocket (status messages
+    # still do), and no HUD video is recorded or post-rendered. meta.json (the
+    # per-frame robot records the scouting metrics read) is unchanged. Saves
+    # the loop's HUD drawing (~100-220 s a match on an A6000) and the
+    # post-render that otherwise competes with the next job. HEADLESS=0 to
+    # draw and stream as upstream does.
+    Knob("headless", "HEADLESS", bool, True, section="Streaming & output"),
     # Hybrid floor-fuel density + cluster + individual piece tracking (2026 REBUILT,
     # docs/superpowers/specs/2026-11-28-floor-fuel-tracking-design.md). Writes
     # floor_fuel.json.gz alongside meta.json and overlays the hybrid heatmap +

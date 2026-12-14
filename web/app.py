@@ -10009,6 +10009,10 @@ class InferenceJob:
     def _new_replay_recorder(self) -> ReplayRecorder:
         """hud_post_render on: metadata-only recorder + draw list (the video is
         rendered after finalize). Off: today's live-encoding recorder."""
+        if getattr(self.config, "headless", False):
+            # Headless: meta.json only; no video now and none rendered later.
+            self._replay_draw_list = False
+            return ReplayRecorder(record_video=False)
         self._replay_draw_list = bool(getattr(self.config, "hud_post_render", False))
         return ReplayRecorder(record_video=not self._replay_draw_list)
 
@@ -13339,9 +13343,13 @@ class InferenceJob:
                 with self._stage("loop.hud"):
                     # hud_post_render: what is drawn is also recorded (draw list).
                     _draw_line = {} if self._replay_draw_list else None
-                    annotated_frame = self._live_hud(
-                        overhead_frame, frame, detections, tracked_robot_boxes,
-                        track_outs, per_camera, fused, frame_num, draw_line=_draw_line)
+                    if getattr(self.config, "headless", False):
+                        # Nothing to draw for: the recorder keeps metadata only.
+                        annotated_frame = overhead_frame
+                    else:
+                        annotated_frame = self._live_hud(
+                            overhead_frame, frame, detections, tracked_robot_boxes,
+                            track_outs, per_camera, fused, frame_num, draw_line=_draw_line)
 
                 with self._stage("loop.replay"):
                     # --- Replay recording: capture the composited HUD frame + metadata
@@ -13376,7 +13384,8 @@ class InferenceJob:
                 # rows and encode only when a send is due, and never wait on
                 # the client.
                 with self._stage("loop.ws_emit"):
-                    if self.websocket and self._frame_stream_due(time.perf_counter()):
+                    if (self.websocket and not getattr(self.config, "headless", False)
+                            and self._frame_stream_due(time.perf_counter())):
                         robots_data = self._canonical_robot_rows()
                         events_data = self._recent_events_data()
                         _, buffer = cv2.imencode(
