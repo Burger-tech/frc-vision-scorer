@@ -13,6 +13,9 @@ Built by FRC Team 2102 (Team Paradox) during the 2026 REBUILT season. It's a
 work in progress: detection, location and identity work well; per-robot
 scoring doesn't exist yet.
 
+Contact: at parallax@team2102.org
+DM: Nick Foote on Chief Delphi (https://www.chiefdelphi.com/u/footie/summary)
+
 - **Demo reel** (20 minutes of the whole 2026 Curie Division, good, middling
   and bad): https://youtu.be/ZpAQoMeAiNk
 - **Full write-up** with every chart and how it was tested:
