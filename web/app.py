@@ -173,6 +173,7 @@ from web.field.crop_buffer import CropBuffer
 from web.hud_util import select_coasting_ghosts, draw_dashed_box
 from web import hud_draw
 from web import hud_render
+from web.frame_export import FrameExporter
 from web.field.bumper import bumper_band_box, bumper_crop
 from web.field.zones import (
     inflate_zones,
@@ -11519,6 +11520,15 @@ class InferenceJob:
                 export_t0 = time.perf_counter()
                 exported = 0
                 cap_pre = cv2.VideoCapture(str(self.video_path))
+                # frame_export_workers (web/frame_export.py): resize + JPEG on a
+                # thread pool while this thread keeps decoding.
+                _export_workers = int(getattr(self.config, "frame_export_workers", 0) or 0)
+                if _export_workers <= 0:
+                    from web.cpu_budget import effective_cpu_count
+                    _export_workers = min(8, effective_cpu_count())
+                _exporter = FrameExporter(
+                    _export_workers,
+                    lambda label, e: print(f"  [{self.tracker_tag}] Error exporting frame {label}: {e}"))
                 try:
                     first_export_frame = all_frames[0]
                     export_frame_set = set(all_frames)
@@ -11554,9 +11564,9 @@ class InferenceJob:
                                         crop = crop[top_crop_px:, :]
                                     new_w = int(crop.shape[1] * export_scale)
                                     new_h = int(crop.shape[0] * export_scale)
-                                    small = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
                                     fname = os.path.join(view_dirs[view.name].name, f"{view_local_idx:05d}.jpg")
-                                    cv2.imwrite(fname, small, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                                    _exporter.submit(crop, (new_w, new_h), fname,
+                                                     f"{view_local_idx} for view {view.name}")
  
                                     # Motion evidence for the seed frame: diff
                                     # vs this view's previous kept frame (low-
@@ -11680,6 +11690,7 @@ class InferenceJob:
                     print(f"  [{self.tracker_tag}] Error during single-pass frame export: {e}")
                 finally:
                     cap_pre.release()
+                    _exporter.close()
                 self.timings["frame_export"] = self.timings.get("frame_export", 0.0) + (time.perf_counter() - export_t0)
                 print(f"  [{self.tracker_tag}] Exported {exported} frames/view across {N} view(s) in "
                       f"{time.perf_counter() - export_t0:.1f}s (single sequential decode pass)")

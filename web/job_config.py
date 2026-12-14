@@ -310,6 +310,12 @@ KNOBS = [
     # threads, masks byte-identical (est. -100-130 s/job on the pod).
     Knob("sam3_frame_load_workers", "SAM3_FRAME_LOAD_WORKERS", int, 0,
          min=0, max=64, section="Tracking backend"),
+    # Threads that resize + JPEG-encode the SAM3 frame export (Resonance fork).
+    # The export decoded, resized and wrote every view's crop one at a time on
+    # the job's thread (143 s of an L40S qm1). 0 = auto (min(8, effective
+    # CPUs)), 1 = inline as upstream. Same files byte for byte.
+    Knob("frame_export_workers", "FRAME_EXPORT_WORKERS", int, 0,
+         min=0, max=64, section="Tracking backend"),
     # Propagate the SAM3 camera views (main + corners) CONCURRENTLY instead of
     # one after another: one predictor per in-flight view (~3.5 GB weights +
     # its chunk session each) on worker threads, each on its own CUDA stream
