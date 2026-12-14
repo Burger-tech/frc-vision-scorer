@@ -14,6 +14,7 @@ work in progress: detection, location and identity work well; per-robot
 scoring doesn't exist yet.
 
 Contact: at parallax@team2102.org
+
 DM: Nick Foote on Chief Delphi (https://www.chiefdelphi.com/u/footie/summary)
 
 - **Demo reel** (20 minutes of the whole 2026 Curie Division, good, middling
