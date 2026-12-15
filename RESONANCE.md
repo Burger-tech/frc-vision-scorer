@@ -17,17 +17,19 @@ It stays under the AGPL-3.0, like upstream: see [LICENSE](LICENSE).
 
 Resonance's runner also sends these settings with every match. They exist upstream too:
 `floor_fuel_track`, `airborne_corner_views`, `fuel_final_labels`, `announcer` and
-`robot_height_sidecar` off (2026 fuel tracking and commentary, which Resonance doesn't use), and
-`sam3_parallel_views` on (the camera views track at the same time on 48 GB cards).
+`robot_height_sidecar` off (2026 fuel tracking and commentary, which Resonance doesn't use). It
+keeps `sam3_parallel_views` off: on qm1 it lost a fifth of the robot coverage in auto and was
+slower than tracking the views one after another.
 
 ## Measured
 
-RunPod L40S, event 2026code, one GPU:
+RunPod L40S, event 2026code, match qm1 each time, one GPU:
 
-| Match | Settings | Whole job |
-|---|---|---|
-| qm1 | upstream defaults | 1598 s |
-| qm2 | runner settings + `headless` | 801 s |
+| Run | Whole job | SAM3 | Robot-seconds seen in auto |
+|---|---|---|---|
+| upstream defaults | 1598 s | 706 s | 92.5 |
+| runner settings + `headless`, parallel views on | 978 s | 638 s (wall) | 73.9 |
+| runner settings + `headless`, parallel views off | 929 s | 648 s | 92.5 |
 
 ## Keeping up with upstream
 
