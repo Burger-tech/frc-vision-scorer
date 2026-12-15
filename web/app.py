@@ -3067,7 +3067,8 @@ class InferenceJob:
                 return None
             return b.get(local_idx)
 
-        def detect_frame_fn(local_idx, frame_path):
+        def _detect_one(local_idx, frame_path):
+            batch_state["img"] = None
             try:
                 if local_idx is None or local_idx >= len(view_plan.source_frames):
                     return []
@@ -3077,6 +3078,7 @@ class InferenceJob:
                     img, batch_state["pre"] = got
                 else:
                     img, batch_state["pre"] = cv2.imread(frame_path), {}
+                batch_state["img"] = img
                 if img is None:
                     return []
                 # Payload: per-box detector confidence (never read by TBD).
@@ -3170,6 +3172,46 @@ class InferenceJob:
                           f"idx={local_idx}: {e}")
                 return []
 
+        # Resonance fork (phase_a_batch): the sweep asks for frames in order, so
+        # the first call of each batch runs the cascade for the rest of the
+        # batch too (still in order: the motion pair stays the same), then
+        # embeds every robot crop of the block in one call for
+        # make_embed_frame_fn to hand out.
+        ahead: dict = {}
+        embs = self.__dict__.setdefault("_phase_a_embs", {})
+        if not getattr(self.config, "sam3_parallel_views", False):
+            embs.clear()   # one view at a time: nothing left from the last one
+        want_embed = float(getattr(self.config, "selective_app_weight", 0.0) or 0.0) > 0.0
+
+        def detect_frame_fn(local_idx, frame_path):
+            n = int(getattr(self.config, "phase_a_batch", 0) or 0)
+            if n <= 1 or local_idx is None:
+                return _detect_one(local_idx, frame_path)
+            hit = ahead.pop(local_idx, None)
+            if hit is not None and hit[0] == frame_path:
+                return hit[1]
+            out = _detect_one(local_idx, frame_path)
+            b = batch_state["batcher"]
+            if b is None or local_idx >= len(b.paths) or b.paths[local_idx] != frame_path:
+                return out
+            block = [(frame_path, out, batch_state["img"])]
+            for j in range(local_idx + 1, min(local_idx - local_idx % n + n, len(b.paths))):
+                o = _detect_one(j, b.paths[j])
+                ahead[j] = (b.paths[j], o)
+                block.append((b.paths[j], o, batch_state["img"]))
+            emb = self.robot_embedder
+            if want_embed and emb is not None:
+                items = [(p, img, [d[0] for d in o]) for p, o, img in block if img is not None and o]
+                try:
+                    vecs = batch_detect.embed_many(emb, [(img, boxes) for _p, img, boxes in items])
+                    for (p, _img, boxes), v in zip(items, vecs):
+                        embs[(p, tuple(tuple(bx) for bx in boxes))] = v
+                except Exception as e:
+                    if not err_state["warned"]:
+                        err_state["warned"] = True
+                        print(f"  [selective] batched embed error view={view.name}: {e}")
+            return out
+
         return detect_frame_fn
 
     def make_embed_frame_fn(self):
@@ -3189,6 +3231,11 @@ class InferenceJob:
                 emb = self.robot_embedder
                 if emb is None or not boxes:
                     return [None] * len(boxes)
+                pre = self.__dict__.get("_phase_a_embs")
+                if pre:
+                    got = pre.pop((frame_path, tuple(tuple(b) for b in boxes)), None)
+                    if got is not None and len(got) == len(boxes):
+                        return got
                 img = cv2.imread(frame_path)
                 if img is None:
                     return [None] * len(boxes)

@@ -336,6 +336,28 @@ class S4RobotEmbedder:
             out[i] = vecs[slot].astype(np.float32)
         return out
 
+    def embed_many(self, frames_boxes) -> List[List[Optional[np.ndarray]]]:
+        """``embed_batch`` for several frames in one forward pass (Resonance fork:
+        the selective sweep's batched block). ``frames_boxes``: [(frame, boxes)]."""
+        outs: List[List[Optional[np.ndarray]]] = []
+        crops, where = [], []
+        for f, (frame, boxes) in enumerate(frames_boxes):
+            outs.append([None] * len(boxes))
+            for i, b in enumerate(boxes):
+                if b is None:
+                    continue
+                c = robot_crop(frame, b)
+                if c is None:
+                    continue
+                crops.append(self._deinterlace_crop(c))
+                where.append((f, i))
+        if not crops or not self._ensure_model():
+            return outs
+        vecs = self._impl.embed_crops(crops)
+        for slot, (f, i) in enumerate(where):
+            outs[f][i] = vecs[slot].astype(np.float32)
+        return outs
+
     def release(self) -> None:
         """Drop the net (the job's GPU-release path calls this)."""
         self._impl = None

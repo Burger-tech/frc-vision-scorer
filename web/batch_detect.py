@@ -110,3 +110,12 @@ class FrameBatcher:
     def close(self) -> None:
         self._pool.shutdown(wait=False)
         self._cache.clear()
+
+
+def embed_many(embedder: Any, frames_boxes: list) -> list:
+    """Embeddings for [(frame, boxes)]: one call for embedders with
+    ``embed_many`` (S4), else one ``embed_batch`` per frame."""
+    many = getattr(embedder, "embed_many", None)
+    if callable(many):
+        return many(frames_boxes)
+    return [embedder.embed_batch(frame, boxes) for frame, boxes in frames_boxes]
