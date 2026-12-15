@@ -36,6 +36,23 @@ RunPod L40S, event 2026code, match qm1 each time, one GPU:
 | runner settings + `headless`, parallel views off | 929 s | 648 s | 92.5 |
 | all fork changes, parallel views off (repeat) | 929 s | 671 s | 92.7 |
 
+Speed settings on 2026code qm1, one L40S (2026-12-14), each on top of the
+runner settings and every fork change above. "Seen" is robot-seconds with a
+tracked position; "unidentified" is teleop robot-seconds without a team.
+
+| Setting | Whole job | Auto seen | Teleop seen | Unidentified teleop | Verdict |
+|---|---|---|---|---|---|
+| none (baseline) | 929 s | 92.7 | 562.5 | 133.0 | |
+| `sam3_compile` | 684 s | 92.5 | 570.2 | 132.7 | on for cloud runs |
+| `sam3_multiplex` | main view alone 909 s (stopped) | | | | slower |
+| `selective_mask_prop` off | 851 s | 76.6 | 584.5 | 192.5 | worse |
+| `sam3_track_fps` 5 | 473 s | 83.7 | 589.6 | 130.7 | loses auto (7725: 3 s) |
+| `selective_sam_budget_frac` 0.5 | 379 s | 74.0 | 570.1 | 142.2 | loses auto |
+
+With the 0.5 budget, SAM3 propagation is only ~47 s; what's left is selective
+mode's per-frame detector sweep (~146 s over both views, see `phase_a_batch`)
+and the tracker's own Python (~148 s).
+
 Two jobs on one L40S at once (two app processes sharing `SAM_PHASE_LOCK_FILE`,
 qm1 and qm2 started together): both finished in 1705 s. Run one after the
 other they take roughly 1050 s + 950 s of wall time, so the gain is about 15%,
