@@ -16,6 +16,7 @@ Two more endpoints serve the announcer pipeline (``web/announcer.py``):
   text generation with the judge's own Gemma weights.
 
 Every endpoint takes the same lock, so the GPU runs one request at a time.
+(Resonance fork: /v1/systemone preprocesses its images before taking it.)
 
 Runs inside the isolated ``.venv-gemma4`` environment (which holds ``transformers>=5.5``
 for Gemma 4 without colliding with the app venv's SAM3/YOLO pins):
@@ -325,8 +326,10 @@ class Gemma4JudgeBackend:
                 flush=True,
             )
 
-    def _score_question(self, state, images, question) -> tuple[dict, int]:
-        torch = self.torch
+    def _prepare_question(self, state, images, question) -> tuple:
+        """CPU half of one question: chat template, image preprocessing and
+        tokenising. Safe to run outside the GPU lock (Resonance fork), so a
+        second request's preprocessing overlaps the first one's forward pass."""
         messages, option_ids, option_letters = build_choice_messages(state, images, question)
         soft_tokens = pick_max_soft_tokens(images, self.default_soft_tokens)
 
@@ -340,6 +343,12 @@ class Gemma4JudgeBackend:
             return_tensors="pt",
             images_kwargs={"max_soft_tokens": soft_tokens},
         )
+        return inputs, option_ids, option_letters
+
+    def _forward_question(self, prepared) -> tuple[dict, int]:
+        """GPU half: one forward pass over a prepared question."""
+        torch = self.torch
+        inputs, option_ids, option_letters = prepared
         inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
         n_tokens = int(inputs["input_ids"].shape[-1])
 
@@ -359,14 +368,28 @@ class Gemma4JudgeBackend:
         letter_mass = float(torch.exp(torch.logsumexp(opt_logits, dim=-1) - log_z).item())
         return {"probabilities": dict(zip(option_ids, probs)), "letter_mass": round(letter_mass, 4)}, n_tokens
 
-    def answer(self, state, images, questions) -> dict:
+    def _score_question(self, state, images, question) -> tuple[dict, int]:
+        return self._forward_question(self._prepare_question(state, images, question))
+
+    def prepare(self, state, images, questions) -> dict:
+        """Every question's CPU half, keyed like ``questions``. Its own lock:
+        the fast tokenizer is not safe to call from two threads at once, but
+        one request's preprocessing may overlap another's forward pass."""
+        lock = self.__dict__.setdefault("_prep_lock", threading.Lock())
+        with lock:
+            return {qid: self._prepare_question(state, images, q) for qid, q in questions.items()}
+
+    def answer_prepared(self, prepared: dict) -> dict:
         answers = {}
         total_tokens = 0
-        for qid, q in questions.items():
-            ans, n_tok = self._score_question(state, images, q)
+        for qid, prep in prepared.items():
+            ans, n_tok = self._forward_question(prep)
             answers[qid] = ans
             total_tokens += n_tok
         return {"answers": answers, "input_tokens": total_tokens}
+
+    def answer(self, state, images, questions) -> dict:
+        return self.answer_prepared(self.prepare(state, images, questions))
 
     def generate(self, prompt: str, max_new_tokens: int) -> dict:
         """Greedy free-form text generation from one user text turn."""
@@ -570,8 +593,15 @@ def make_handler(backend, lock: threading.Lock):
                     images[ref] = Image.open(io.BytesIO(raw)).convert("RGB")
                 questions = req["questions"]
                 t0 = time.perf_counter()
-                with lock:
-                    res = backend.answer(req.get("state"), images, questions)
+                prepare = getattr(backend, "prepare", None)
+                if callable(prepare) and callable(getattr(backend, "answer_prepared", None)):
+                    # Preprocess outside the lock; only the GPU pass is serialised.
+                    prepared = prepare(req.get("state"), images, questions)
+                    with lock:
+                        res = backend.answer_prepared(prepared)
+                else:
+                    with lock:
+                        res = backend.answer(req.get("state"), images, questions)
                 dt = time.perf_counter() - t0
                 body = {
                     "model": backend.name,

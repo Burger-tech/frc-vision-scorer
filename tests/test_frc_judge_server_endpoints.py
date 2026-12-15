@@ -331,3 +331,38 @@ def test_host_allowed_extra_from_env(monkeypatch):
     assert judge_server.host_allowed("judge.internal:8105")
     assert judge_server.host_allowed("pod-a")
     assert not judge_server.host_allowed("evil.example")
+
+
+# --------------------------------------------------------------------------
+# Resonance fork: /v1/systemone preprocesses outside the GPU lock
+# --------------------------------------------------------------------------
+
+class SplitBackend(FakeBackend):
+    def __init__(self, lock):
+        super().__init__()
+        self.lock = lock
+
+    def prepare(self, state, images, questions):
+        self.calls.append(("prepare", self.lock.locked()))
+        return {qid: "prepped" for qid in questions}
+
+    def answer_prepared(self, prepared):
+        self.calls.append(("answer_prepared", self.lock.locked(), sorted(prepared)))
+        return {"answers": {qid: {"probabilities": {"yes": 1.0, "no": 1.0}} for qid in prepared},
+                "input_tokens": 5}
+
+
+def test_systemone_prepares_outside_the_lock_and_answers_inside():
+    lock = threading.Lock()
+    backend = SplitBackend(lock)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), judge_server.make_handler(backend, lock))
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        req = {"state": {}, "questions": {"q1": {"type": "choice",
+                                                 "criteria": {"yes": "a", "no": "b"}}}}
+        code, body = _request(f"http://127.0.0.1:{srv.server_address[1]}/v1/systemone", req)
+        assert code == 200 and body["usage"]["input_tokens"] == 5
+        assert backend.calls == [("prepare", False), ("answer_prepared", True, ["q1"])]
+    finally:
+        srv.shutdown()
+        srv.server_close()
