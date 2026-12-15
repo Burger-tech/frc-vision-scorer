@@ -30,6 +30,7 @@ RunPod L40S, event 2026code, match qm1 each time, one GPU:
 | upstream defaults | 1598 s | 706 s | 92.5 |
 | runner settings + `headless`, parallel views on | 978 s | 638 s (wall) | 73.9 |
 | runner settings + `headless`, parallel views off | 929 s | 648 s | 92.5 |
+| all fork changes, parallel views off (repeat) | 929 s | 671 s | 92.7 |
 
 ## Keeping up with upstream
 
