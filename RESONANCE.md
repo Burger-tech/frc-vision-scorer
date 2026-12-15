@@ -44,12 +44,11 @@ tracked position; "unidentified" is teleop robot-seconds without a team.
 | Setting | Whole job | Auto seen | Teleop seen | Unidentified teleop | Verdict |
 |---|---|---|---|---|---|
 | none (baseline) | 929 s | 92.7 | 562.5 | 133.0 | |
-| `sam3_compile` | 684 s | 92.5 | 570.2 | 132.7 | on for cloud runs |
+| `sam3_compile` | 684 s | 92.5 | 570.2 | 132.7 | kept |
 | `sam3_multiplex` | main view alone 909 s (stopped) | | | | slower |
 | `selective_mask_prop` off | 851 s | 76.6 | 584.5 | 192.5 | worse |
 | `sam3_track_fps` 5 | 473 s | 83.7 | 589.6 | 130.7 | loses auto (7725: 3 s) |
 | `selective_sam_budget_frac` 0.5 | 379 s | 74.0 | 570.1 | 142.2 | loses auto |
-
 | `sam3_compile` + budget 0.5 + `selective_spare_auto` + `phase_a_batch` 16 | 579 s (wall 651, first job on the pod) | 92.7 | 586.2 | 126.8 | on for cloud runs |
 | same, budget 0.35 | 485 s (wall 554) | 92.5 | 582.9 | 144.8 | |
 | same as the first, no `phase_a_batch` | 516 s (wall 583) | 92.7 | 595.2 | 134.3 | |
