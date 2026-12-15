@@ -1242,9 +1242,22 @@ class Sam3FieldTracker(MaskFieldTracker):
         retire_culled: bool = False,
         frame_load_workers: int = 0,
         reseed_max_age: int | None = None,
+        pool: Any = None,
     ) -> None:
         if device != "cuda":
             raise RuntimeError("SAM 3 video model currently requires CUDA")
+
+        # sam3_keep_models (web/field/sam3_pool.py): reuse a predictor an
+        # earlier job built with the same arguments.
+        self._pool, self._pool_key, self._pooled_predictor = None, None, None
+        self.from_pool = False
+        if predictor is None and pool is not None:
+            self._pool = pool
+            self._pool_key = (
+                checkpoint or os.environ.get("SAM3_CHECKPOINT") or None,
+                bool(multiplex), bool(compile_model), int(max_objects))
+            predictor = pool.take(self._pool_key)
+            self.from_pool = predictor is not None
 
         if predictor is None:
             checkpoint = checkpoint or os.environ.get("SAM3_CHECKPOINT") or None
@@ -1320,6 +1333,8 @@ class Sam3FieldTracker(MaskFieldTracker):
                 print(f"  [SAM3] threaded frame loader: "
                       f"{self.frame_load_workers_active} workers")
 
+        if self._pool is not None:
+            self._pooled_predictor = predictor
         adapter = Sam3PredictorAdapter(
             predictor,
             chunk_frames=chunk_frames if chunk_frames else SAM3_CHUNK_FRAMES,
@@ -1339,6 +1354,14 @@ class Sam3FieldTracker(MaskFieldTracker):
         )
         # The adapter returns real torch tensors and benefits from inference mode.
         self._real_torch = True
+
+    def return_to_pool(self) -> bool:
+        """sam3_keep_models: hand the predictor back for the next job. Safe to
+        call twice; False when there is no pool or it kept no more copies."""
+        pred, self._pooled_predictor = self._pooled_predictor, None
+        if self._pool is None or pred is None:
+            return False
+        return bool(self._pool.give(self._pool_key, pred))
 
     def _retire_object(self, state: Any, oid: int) -> None:
         """sam3_retire_culled: drop a culled/evicted id from the SAM3 session

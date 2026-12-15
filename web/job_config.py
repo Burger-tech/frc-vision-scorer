@@ -316,6 +316,12 @@ KNOBS = [
     # CPUs)), 1 = inline as upstream. Same files byte for byte.
     Knob("frame_export_workers", "FRAME_EXPORT_WORKERS", int, 0,
          min=0, max=64, section="Tracking backend"),
+    # Keep built SAM3 predictors between jobs (Resonance fork,
+    # web/field/sam3_pool.py) instead of building them from the checkpoint for
+    # every match (~30-40 s a match on a cloud GPU). Only on cards with
+    # >= 40 GiB: smaller ones free them after tracking for the judge / vLLM
+    # reader, as upstream does. SAM3_KEEP_MODELS=0 to rebuild every job.
+    Knob("sam3_keep_models", "SAM3_KEEP_MODELS", bool, True, section="Tracking backend"),
     # Propagate the SAM3 camera views (main + corners) CONCURRENTLY instead of
     # one after another: one predictor per in-flight view (~3.5 GB weights +
     # its chunk session each) on worker threads, each on its own CUDA stream

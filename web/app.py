@@ -3162,6 +3162,36 @@ class InferenceJob:
 
         return embed_frame_fn
 
+    def _sam3_pool(self, device: str):
+        """sam3_keep_models: the process-wide predictor pool, or None (knob off,
+        not CUDA, or a card under sam3_pool.MIN_TOTAL_GIB)."""
+        from web.field import sam3_pool
+        if device != "cuda" or not getattr(self.config, "sam3_keep_models", False):
+            return None
+        total = getattr(type(self), "_cuda_total_gib", None)
+        if total is None:
+            try:
+                import torch
+                total = torch.cuda.get_device_properties(0).total_memory / 2**30
+            except Exception:
+                total = 0.0
+            type(self)._cuda_total_gib = total
+        return sam3_pool.POOL if sam3_pool.pool_enabled(True, total) else None
+
+    def _return_sam_trackers(self, trackers) -> None:
+        """sam3_keep_models: hand finished trackers' predictors to the pool."""
+        kept = 0
+        for t in trackers or []:
+            fn = getattr(t, "return_to_pool", None)
+            if fn is None:
+                continue
+            try:
+                kept += bool(fn())
+            except Exception as e:
+                print(f"  [SAM3] keep models: not kept ({type(e).__name__}: {e})")
+        if kept:
+            print(f"  [SAM3] keep models: {kept} predictor(s) kept for the next job")
+
     def _build_parallel_view_trackers(self, make_tracker, device: str) -> list:
         """sam3_parallel_views: build the EXTRA SAM3 trackers (one per
         additional concurrently-propagated view) after the primary tracker
@@ -3182,6 +3212,12 @@ class InferenceJob:
                 print(f"  [SAM3] parallel views: VRAM probe failed ({e})")
         else:
             n_views = min(n_views, 1)  # never parallel off-GPU
+        # sam3_keep_models: predictors kept from earlier jobs are already
+        # resident, so they need no free VRAM of their own.
+        pool = self._sam3_pool(device)
+        if pool is not None and free_bytes is not None:
+            from web.field.parallel_views import SAM3_MODEL_GIB
+            free_bytes += int(pool.free_count() * SAM3_MODEL_GIB * 1024 ** 3)
         n, reason = plan_parallel_views(
             n_views, self.config.sam3_parallel_max, free_bytes,
             self.config.sam3_chunk_frames)
@@ -3356,6 +3392,7 @@ class InferenceJob:
                 self.identity_diagnostics.absorb(diags[name])
             for d, keys in zip(view_dicts, pre_keys):
                 reorder_view_keys(d, names, keys)
+            self._return_sam_trackers(self._sam3_extra_trackers)
             self._sam3_extra_trackers = []
             trackers = streams = None
             wall = time.perf_counter() - t0
@@ -11314,8 +11351,11 @@ class InferenceJob:
                                 _frame_load_workers = min(16, effective_cpu_count())
                             if _frame_load_workers <= 1:
                                 _frame_load_workers = 0
+                            _sam3_pool = self._sam3_pool(device)
+
                             def _make_sam3_tracker():
                                 return Sam3FieldTracker(
+                                    pool=_sam3_pool,
                                     checkpoint=SAM3_CHECKPOINT,
                                     device=device,
                                     offload_video_to_cpu=offload_vid,
@@ -11343,7 +11383,8 @@ class InferenceJob:
                                 f"skip_detector_heads={self.config.sam3_skip_detector_heads}"
                                 f"(active={tracker.skip_detector_heads_active}), "
                                 f"retire_culled={self.config.sam3_retire_culled}, "
-                                f"frame_load_workers={tracker.frame_load_workers_active}"
+                                f"frame_load_workers={tracker.frame_load_workers_active}, "
+                                f"kept_model={tracker.from_pool}"
                             )
                         else:
                             from web.field.mask_tracker import MaskFieldTracker
@@ -12375,6 +12416,7 @@ class InferenceJob:
                 # The finished load task still holds its result tuple, tracker
                 # included: without dropping it too the predictor stays on the
                 # GPU through the whole analysis loop.
+                self._return_sam_trackers([mask_tracker])
                 del mask_tracker, model_load_task
                 # Staggered jobs: hand the SAM phase to the next job only now, so
                 # the cache release in _release_sam_phase returns the predictor's
