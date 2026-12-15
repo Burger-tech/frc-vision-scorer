@@ -175,6 +175,7 @@ from web import hud_draw
 from web import hud_render
 from web.frame_export import FrameExporter
 from web.frame_reader import ForwardReader
+from web import batch_detect
 from web.field.bumper import bumper_band_box, bumper_crop
 from web.field.zones import (
     inflate_zones,
@@ -2750,7 +2751,9 @@ class InferenceJob:
                 0.25,
                 ROBOT_FILL_CONF if ROBOT_FILL_ENABLED else u_bumper_floor,
             )
-            u_res = _predict_det(u_model, frame, conf=u_min_conf, imgsz=u_imgsz)
+            u_res = batch_detect.take(u_model, frame, u_min_conf)
+            if u_res is None:
+                u_res = _predict_det(u_model, frame, conf=u_min_conf, imgsz=u_imgsz)
             u_dets = sv.Detections.from_ultralytics(u_res)
             u_bump_raw, u_whole_raw, ball_boxes, _u_hubs = u_schema.split_unified(u_dets)
             # Coalesce split L-shaped bumper faces covered by one spanning bumper
@@ -2795,9 +2798,11 @@ class InferenceJob:
             else:
                 whole_boxes, ball_boxes = self._detect_whole_robots(
                     frame, with_balls=True, conf_out=conf_out)
-        person_res = self.person_model(
-            frame, classes=[0], conf=DET_CONF_THRESHOLD, verbose=False
-        )[0]
+        person_res = batch_detect.take(self.person_model, frame, DET_CONF_THRESHOLD)
+        if person_res is None:
+            person_res = self.person_model(
+                frame, classes=[0], conf=DET_CONF_THRESHOLD, verbose=False
+            )[0]
         person_dets = sv.Detections.from_ultralytics(person_res)
         person_boxes = [
             tuple(person_dets.xyxy[i]) for i in range(len(person_dets))
@@ -3032,13 +3037,46 @@ class InferenceJob:
         """
         err_state = {"warned": False}
         prev_state = {"idx": None, "gray": None}
+        batch_state = {"batcher": None, "pre": {}}
+
+        def _batched(local_idx, frame_path):
+            """(image, precomputed results) from the phase_a_batch sweep, or
+            None to read and detect this frame one at a time."""
+            n = int(getattr(self.config, "phase_a_batch", 0) or 0)
+            if n <= 1:
+                return None
+            b = batch_state["batcher"]
+            if b is None:
+                import glob as _glob
+                paths = sorted(_glob.glob(os.path.join(os.path.dirname(frame_path), "*.jpg")))
+                u_model, _schema, u_imgsz = self._select_unified_detector(
+                    None if _is_main_cam(view) else view.name)
+                models, confs = [], []
+                if u_model is not None:
+                    floor = min(0.25, float(self.config.det_conf_floor),
+                                ROBOT_FILL_CONF if ROBOT_FILL_ENABLED else 1.0)
+                    models.append((u_model, lambda m, ims, c=floor, z=u_imgsz: (
+                        m(ims, conf=c, imgsz=z, verbose=False) if z is not None
+                        else m(ims, conf=c, verbose=False))))
+                    confs.append(floor)
+                models.append((self.person_model, lambda m, ims: m(
+                    ims, classes=[0], conf=DET_CONF_THRESHOLD, verbose=False)))
+                confs.append(DET_CONF_THRESHOLD)
+                b = batch_state["batcher"] = batch_detect.FrameBatcher(paths, models, confs, batch=n)
+            if local_idx >= len(b.paths) or b.paths[local_idx] != frame_path:
+                return None
+            return b.get(local_idx)
 
         def detect_frame_fn(local_idx, frame_path):
             try:
                 if local_idx is None or local_idx >= len(view_plan.source_frames):
                     return []
                 source_frame = view_plan.source_frames[local_idx]
-                img = cv2.imread(frame_path)
+                got = _batched(local_idx, frame_path)
+                if got is not None:
+                    img, batch_state["pre"] = got
+                else:
+                    img, batch_state["pre"] = cv2.imread(frame_path), {}
                 if img is None:
                     return []
                 # Payload: per-box detector confidence (never read by TBD).
@@ -3055,7 +3093,8 @@ class InferenceJob:
                         seed_kwargs["motion_grays"] = (prev_state["gray"], cur_gray)
                     prev_state["idx"] = local_idx
                     prev_state["gray"] = cur_gray
-                merged = self._robot_seed_candidates(img, **seed_kwargs)
+                with batch_detect.use_precomputed(img, batch_state["pre"]):
+                    merged = self._robot_seed_candidates(img, **seed_kwargs)
                 export_h, export_w = img.shape[:2]
                 # Reconstruct the full-res (non-top-cropped) view frame shape the
                 # field filter expects for its box-fraction backstop: export ->

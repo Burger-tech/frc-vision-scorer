@@ -2874,6 +2874,10 @@ class MaskFieldTracker:
         """
         import glob as _glob
 
+        stage_s = self.__dict__.setdefault("stage_s", {})
+        detect_frame_fn = timed_fn(detect_frame_fn, stage_s, "phase_a.detect")
+        embed_frame_fn = timed_fn(embed_frame_fn, stage_s, "phase_a.embed")
+
         from web.field.selective_prop import (  # local import: keep module load light
             ExitMachine,
             TbdTracker,
