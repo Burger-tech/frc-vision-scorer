@@ -3310,6 +3310,7 @@ class InferenceJob:
         if self.config.selective_mask_prop:
             try:
                 cfg = self._selective_config()
+                cfg.budget_exempt_until = self._auto_exempt_local(view.name)
                 view_tracks = await _in_thread(
                     mask_tracker.track_selective,
                     frames_dir=track_kwargs["frames_dir"],
@@ -8131,6 +8132,21 @@ class InferenceJob:
         if not self._frame_knobs_relative():
             return q
         return scale_accel_noise(q, self._frame_knob_fps(), FRAME_KNOB_REF_FPS)
+
+    def _auto_exempt_local(self, view_name: str) -> int:
+        """selective_spare_auto: the first local frame index of ``view_name``
+        past auto (+ selective_spare_auto_seconds); 0 when off or unknown.
+        Resonance fork."""
+        if not getattr(self.config, "selective_spare_auto", False):
+            return 0
+        auto = next((p for p in self.match_periods if p.get("label") == "auto"), None)
+        if not auto or auto.get("end_frame") is None:
+            return 0
+        cutoff = int(auto["end_frame"]) + int(round(
+            float(self.config.selective_spare_auto_seconds) * max(self.video_fps or 0.0, 0.0)))
+        src_to_local = (getattr(self, "tracker_view_source_to_local", {}) or {}).get(view_name) or {}
+        before = [loc for src, loc in src_to_local.items() if src <= cutoff]
+        return (max(before) + 1) if before else 0
 
     def _selective_config(self) -> SelectiveConfig:
         """SelectiveConfig for track_selective from the job knobs, with the

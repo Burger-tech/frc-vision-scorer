@@ -2971,6 +2971,11 @@ class MaskFieldTracker:
         # over-budget episode (a smaller later one may still fit) and, once the
         # budget is exhausted mid-episode, every remaining episode is dropped.
         budget_frames = int(round(cfg.sam_budget_frac * n_frames))
+        # Resonance fork: frames before ``exempt_until`` (auto) run outside the
+        # budget; ``budget_used`` counts only the rest (``sam_used`` stays the
+        # sam_frames cost stat).
+        exempt_until = int(getattr(cfg, "budget_exempt_until", 0) or 0)
+        budget_used = 0
 
         all_outcomes: list = []
         sam_used = 0
@@ -3001,7 +3006,8 @@ class MaskFieldTracker:
             # entry plus one settle streak. Skip the whole episode if it cannot
             # fit; once the budget is exhausted, drop every remaining episode.
             min_cost = (max_entry - episode_start) + cfg.min_streak
-            if budget_exhausted or sam_used + min_cost > budget_frames:
+            if episode_start >= exempt_until and (
+                    budget_exhausted or budget_used + min_cost > budget_frames):
                 dropped_windows += len(episode)
                 continue
 
@@ -3096,9 +3102,11 @@ class MaskFieldTracker:
                             masks_by_oid, probs_by_oid = self._selective_collect(
                                 obj_ids, mask_logits, tracker_probs)
                             sam_used += 1
+                            if f >= exempt_until:
+                                budget_used += 1
                             last_fed = f
                             closed = machine.step(f, masks_by_oid, probs_by_oid)
-                            if sam_used >= budget_frames:
+                            if f >= exempt_until and budget_used >= budget_frames:
                                 # Budget hit mid-episode: stop the generator and
                                 # let outcomes() force-close every still-open
                                 # window as healthy END (masks so far are kept),

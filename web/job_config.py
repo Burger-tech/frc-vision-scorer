@@ -326,6 +326,11 @@ KNOBS = [
     # detector and person model on this many frames per GPU call (0 = one
     # frame at a time, as upstream). web/batch_detect.py.
     Knob("phase_a_batch", "PHASE_A_BATCH", int, 0, min=0, max=64, section="Tracking backend"),
+    # Resonance fork: selective_sam_budget_frac applies to teleop only; auto
+    # (plus selective_spare_auto_seconds) always gets full SAM.
+    Knob("selective_spare_auto", "SELECTIVE_SPARE_AUTO", bool, False, section="Tracking backend"),
+    Knob("selective_spare_auto_seconds", "SELECTIVE_SPARE_AUTO_SECONDS", float, 3.0, min=0.0, max=30.0,
+         section="Tracking backend"),
     # Propagate the SAM3 camera views (main + corners) CONCURRENTLY instead of
     # one after another: one predictor per in-flight view (~3.5 GB weights +
     # its chunk session each) on worker threads, each on its own CUDA stream

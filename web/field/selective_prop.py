@@ -53,6 +53,10 @@ class SelectiveConfig:
     velocity_deltas: int = 3
     iou_expand: float = 0.25       # expanded-IoU box inflation factor
     sam_budget_frac: float = 1.0   # SAM-frame budget as a fraction of n_frames
+    # Resonance fork: frames before this index (auto) always get SAM and
+    # don't count toward sam_budget_frac, so a teleop budget never
+    # thins out auto paths. 0 = upstream behaviour.
+    budget_exempt_until: int = 0
     kill_coast: bool = False       # coast killed objects instead of raw TBD
     kill_coast_frames: int = 24    # max frames to coast a killed object
     app_weight: float = 0.0        # appearance cost weight; 0 = OFF (exact no-op)

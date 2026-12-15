@@ -831,3 +831,36 @@ def test_track_selective_det_conf_survives_embed_wrapper(tmp_path):
             assert results[f][1]["evidence"]["type"] == "tbd"
             assert results[f][1]["evidence"]["det_conf"] == 0.5 + f / 10
             assert results[f][2]["evidence"]["det_conf"] is None
+
+
+# --------------------------------------------------------------------------
+# Resonance fork: budget_exempt_until spares auto from the SAM budget.
+# --------------------------------------------------------------------------
+def test_track_selective_exempt_frames_run_outside_the_budget(tmp_path):
+    _write_frames(tmp_path, 16)
+    pred = StubSelectivePredictor(lambda f, oid: L)
+    tracker = MaskFieldTracker(predictor=pred)
+    # Same as the mid-episode stop above (budget 5 would end the window at
+    # frame 5), but frames before 9 are exempt: the window settles clean at 8.
+    cfg = _cfg_budget(0.3125)
+    cfg.budget_exempt_until = 9
+    tracker.track_selective(str(tmp_path), _detect_fn(_ONE_GAP_DETS), cfg)
+    stats = tracker.selective_stats
+    assert stats["outcomes"] == {"clean": 1}
+    assert pred.yielded == list(range(1, 9))
+    assert stats["sam_frames"] == 8          # still the true SAM cost
+
+
+def test_track_selective_exempt_episodes_skip_the_precheck(tmp_path):
+    _write_frames(tmp_path, 19)
+    pred = StubSelectivePredictor(lambda f, oid: L)
+    tracker = MaskFieldTracker(predictor=pred)
+    # A budget too small for either episode: with nothing exempt both drop;
+    # exempting the first episode's frames runs it and still drops the second.
+    tracker.track_selective(str(tmp_path), _detect_fn(_TWO_GAP_DETS), _cfg_budget(0.1))
+    assert tracker.selective_stats["episodes"] == 0
+    cfg = _cfg_budget(0.1)
+    cfg.budget_exempt_until = 9
+    tracker.track_selective(str(tmp_path), _detect_fn(_TWO_GAP_DETS), cfg)
+    stats = tracker.selective_stats
+    assert stats["episodes"] == 1 and stats["dropped_windows"] == 1
