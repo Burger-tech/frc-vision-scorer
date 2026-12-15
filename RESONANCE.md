@@ -50,6 +50,13 @@ tracked position; "unidentified" is teleop robot-seconds without a team.
 | `sam3_track_fps` 5 | 473 s | 83.7 | 589.6 | 130.7 | loses auto (7725: 3 s) |
 | `selective_sam_budget_frac` 0.5 | 379 s | 74.0 | 570.1 | 142.2 | loses auto |
 
+| `sam3_compile` + budget 0.5 + `selective_spare_auto` + `phase_a_batch` 16 | 579 s (wall 651, first job on the pod) | 92.7 | 586.2 | 126.8 | on for cloud runs |
+| same, budget 0.35 | 485 s (wall 554) | 92.5 | 582.9 | 144.8 | |
+| same as the first, no `phase_a_batch` | 516 s (wall 583) | 92.7 | 595.2 | 134.3 | |
+
+Sparing auto brought 7725's auto back to 18.7 s (3 s with the plain budget).
+Batching cut the main view's detector sweep from 73 s to 53 s.
+
 With the 0.5 budget, SAM3 propagation is only ~47 s; what's left is selective
 mode's per-frame detector sweep (~146 s over both views, see `phase_a_batch`)
 and the tracker's own Python (~148 s).
