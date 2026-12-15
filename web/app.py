@@ -174,6 +174,7 @@ from web.hud_util import select_coasting_ghosts, draw_dashed_box
 from web import hud_draw
 from web import hud_render
 from web.frame_export import FrameExporter
+from web.frame_reader import ForwardReader
 from web.field.bumper import bumper_band_box, bumper_crop
 from web.field.zones import (
     inflate_zones,
@@ -3338,10 +3339,11 @@ class InferenceJob:
         n = len(view_tracks)
         print(f"  [{self.tracker_tag}] View {view.name}: propagated {n} frames "
               f"in {elapsed:.2f}s ({elapsed / max(1, n) * 1000:.1f} ms/frame)")
-        self._record_tracker_stages(mask_tracker, view.name, elapsed)
+        self._record_tracker_stages(mask_tracker, view.name, elapsed, since=t0)
         return view_tracks
 
-    def _record_tracker_stages(self, mask_tracker, view_name: str, elapsed: float) -> dict:
+    def _record_tracker_stages(self, mask_tracker, view_name: str, elapsed: float,
+                               since: float | None = None) -> dict:
         """Fold the tracker's per-step seconds (detector calls, SAM3 session
         opens, prompts, propagation) into ``timings['sam3.<step>']`` and print
         them with what's left over (the tracker's own Python work). Resonance
@@ -3353,7 +3355,10 @@ class InferenceJob:
             own.clear()
         take = getattr(getattr(mask_tracker, "_predictor", None), "take_stage_seconds", None)
         if callable(take):
-            got = take()
+            try:
+                got = take(since=since)
+            except TypeError:
+                got = take()
             if isinstance(got, dict):
                 for k, v in got.items():
                     stages[k] = stages.get(k, 0.0) + v
@@ -3362,7 +3367,9 @@ class InferenceJob:
             return {}
         for k, v in stages.items():
             self.timings[f"sam3.{k}"] = self.timings.get(f"sam3.{k}", 0.0) + v
-        rest = max(0.0, elapsed - sum(stages.values()))
+        # lead_in overlaps the other steps (it is wall time up to SAM3's first
+        # request), so it is shown but not subtracted.
+        rest = max(0.0, elapsed - sum(v for k, v in stages.items() if k != "lead_in"))
         self.timings["sam3.rest"] = self.timings.get("sam3.rest", 0.0) + rest
         parts = " ".join(f"{k}={v:.1f}s" for k, v in sorted(stages.items(), key=lambda kv: -kv[1]))
         print(f"  [{self.tracker_tag}] View {view_name}: steps {parts} rest={rest:.1f}s")
@@ -11893,7 +11900,9 @@ class InferenceJob:
                             # Returned boxes are scaled into tracker space (0.5x, top-cropped)
                             # coords to match the masks.
                             def make_detect_fn(detect_caps):
-                                state = {"cap": None, "pos": None}
+                                # "cap" is a ForwardReader (released like a
+                                # VideoCapture in the finally below).
+                                state = {"cap": None}
                                 detect_caps.append(state)
 
                                 def detect_fn(local_idx, frame_path):
@@ -11903,13 +11912,19 @@ class InferenceJob:
                                         return None
                                     source_frame = view_plan.source_frames[local_idx]
                                     if state["cap"] is None:
-                                        state["cap"] = cv2.VideoCapture(str(self.video_path))
-                                    cap_l = state["cap"]
-                                    if state["pos"] != source_frame:
-                                        cap_l.set(cv2.CAP_PROP_POS_FRAMES, source_frame)
-                                    ok, fr = cap_l.read()
-                                    state["pos"] = source_frame + 1
-                                    if not ok or fr is None:
+                                        state["cap"] = ForwardReader(str(self.video_path))
+                                    reader = state["cap"]
+                                    # Resonance fork: decode the motion frame
+                                    # (just before) first so both reads go
+                                    # forward instead of seeking twice. Same
+                                    # frames as seeking.
+                                    want_motion = ((self.config.motion_gated_conf
+                                                    or self.config.motion_seed_blobs)
+                                                   and local_idx > 0)
+                                    fr_p = (reader.read(view_plan.source_frames[local_idx - 1])
+                                            if want_motion else None)
+                                    fr = reader.read(source_frame)
+                                    if fr is None:
                                         return None
                                     crop = view.extract(fr)
                                     top_crop_frac = (
@@ -11926,14 +11941,8 @@ class InferenceJob:
                                     # decode per boundary; the YOLO pass beside
                                     # it dwarfs the cost).
                                     motion_grays = None
-                                    if ((self.config.motion_gated_conf
-                                            or self.config.motion_seed_blobs)
-                                            and local_idx > 0):
-                                        prev_sf = view_plan.source_frames[local_idx - 1]
-                                        cap_l.set(cv2.CAP_PROP_POS_FRAMES, prev_sf)
-                                        ok_p, fr_p = cap_l.read()
-                                        state["pos"] = prev_sf + 1
-                                        if ok_p and fr_p is not None:
+                                    if want_motion:
+                                        if fr_p is not None:
                                             pcrop = view.extract(fr_p)
                                             if top_crop_px:
                                                 pcrop = pcrop[top_crop_px:, :]

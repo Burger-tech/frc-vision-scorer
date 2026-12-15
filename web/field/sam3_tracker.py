@@ -695,12 +695,15 @@ class _TimedPredictor:
     def __init__(self, inner: Any, stage_s: dict) -> None:
         self._inner = inner
         self._stage_s = stage_s
+        self.first_request_at: float | None = None   # perf_counter of the first request
 
     def _add(self, key: str, seconds: float) -> None:
         self._stage_s[key] = self._stage_s.get(key, 0.0) + seconds
 
     def handle_request(self, request: dict):
         t0 = time.perf_counter()
+        if self.first_request_at is None:
+            self.first_request_at = t0
         try:
             return self._inner.handle_request(request)
         finally:
@@ -756,10 +759,18 @@ class Sam3PredictorAdapter:
         self.session_open_s_total = 0.0
         self.session_open_count = 0
 
-    def take_stage_seconds(self) -> dict[str, float]:
-        """Return the per-request seconds gathered so far and start over."""
+    def take_stage_seconds(self, since: float | None = None) -> dict[str, float]:
+        """Return the per-request seconds gathered so far and start over.
+        With ``since`` (a perf_counter time, the start of the view's
+        tracking), also ``lead_in``: how long before SAM3 got its first
+        request."""
         out = dict(self.stage_s)
         self.stage_s.clear()
+        first = getattr(self._predictor, "first_request_at", None)
+        if since is not None and first is not None and first >= since:
+            out["lead_in"] = first - since
+        if hasattr(self._predictor, "first_request_at"):
+            self._predictor.first_request_at = None
         return out
 
     # ── SAM2-protocol surface ────────────────────────────────────────

@@ -62,3 +62,24 @@ def test_the_app_records_steps_and_the_rest():
     assert tracker.stage_s == {}
     # a tracker without the hooks records nothing
     assert job._record_tracker_stages(SimpleNamespace(), "main", 1.0) == {}
+
+
+def test_lead_in_is_the_wait_before_sam3s_first_request():
+    import time
+    a = Sam3PredictorAdapter(_Inner())
+    t0 = time.perf_counter()
+    a._predictor.handle_request({"type": "start_session"})
+    got = a.take_stage_seconds(since=t0)
+    assert got["lead_in"] >= 0 and "req.start_session" in got
+    # handed over once, then measured afresh
+    assert a.take_stage_seconds(since=time.perf_counter()) == {}
+
+
+def test_the_app_does_not_count_lead_in_twice():
+    import web.app as app_mod
+    job = app_mod.InferenceJob.__new__(app_mod.InferenceJob)
+    job.timings = {}
+    job.tracker_tag = "SAM3"
+    adapter = SimpleNamespace(take_stage_seconds=lambda since=None: {"lead_in": 4.0, "req.x": 1.0})
+    job._record_tracker_stages(SimpleNamespace(_predictor=adapter), "main", 10.0, since=0.0)
+    assert job.timings["sam3.rest"] == 9.0 and job.timings["sam3.lead_in"] == 4.0
