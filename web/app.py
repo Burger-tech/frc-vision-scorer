@@ -3338,7 +3338,35 @@ class InferenceJob:
         n = len(view_tracks)
         print(f"  [{self.tracker_tag}] View {view.name}: propagated {n} frames "
               f"in {elapsed:.2f}s ({elapsed / max(1, n) * 1000:.1f} ms/frame)")
+        self._record_tracker_stages(mask_tracker, view.name, elapsed)
         return view_tracks
+
+    def _record_tracker_stages(self, mask_tracker, view_name: str, elapsed: float) -> dict:
+        """Fold the tracker's per-step seconds (detector calls, SAM3 session
+        opens, prompts, propagation) into ``timings['sam3.<step>']`` and print
+        them with what's left over (the tracker's own Python work). Resonance
+        fork; the steps are cleared so the next view starts from zero."""
+        stages: dict = {}
+        own = getattr(mask_tracker, "__dict__", {}).get("stage_s")
+        if isinstance(own, dict):
+            stages.update(own)
+            own.clear()
+        take = getattr(getattr(mask_tracker, "_predictor", None), "take_stage_seconds", None)
+        if callable(take):
+            got = take()
+            if isinstance(got, dict):
+                for k, v in got.items():
+                    stages[k] = stages.get(k, 0.0) + v
+        stages = {k: float(v) for k, v in stages.items() if isinstance(v, (int, float))}
+        if not stages:
+            return {}
+        for k, v in stages.items():
+            self.timings[f"sam3.{k}"] = self.timings.get(f"sam3.{k}", 0.0) + v
+        rest = max(0.0, elapsed - sum(stages.values()))
+        self.timings["sam3.rest"] = self.timings.get("sam3.rest", 0.0) + rest
+        parts = " ".join(f"{k}={v:.1f}s" for k, v in sorted(stages.items(), key=lambda kv: -kv[1]))
+        print(f"  [{self.tracker_tag}] View {view_name}: steps {parts} rest={rest:.1f}s")
+        return stages
 
     async def _track_views_parallel(self, track_one_view, trackers, export_pct: float):
         """sam3_parallel_views dispatcher: propagate the camera views

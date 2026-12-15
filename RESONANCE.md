@@ -14,6 +14,7 @@ It stays under the AGPL-3.0, like upstream: see [LICENSE](LICENSE).
 | `headless` setting, on by default | No HUD is drawn, no picture frames go out on the websocket, and no HUD video is recorded or rendered afterwards. `meta.json`, which the scouting metrics read, is unchanged. | `HEADLESS=0` |
 | `frame_export_workers` | The SAM3 frame export resizes and JPEG-encodes each camera view on a thread pool while the next frame decodes. Same files, byte for byte. | `FRAME_EXPORT_WORKERS=1` |
 | `sam3_keep_models`, on by default | Built SAM3 predictors stay on the GPU for the next match instead of being rebuilt from the checkpoint every job (~30-40 s a match). Only on cards with 40 GB or more; smaller cards free them for the judge, as upstream does. | `SAM3_KEEP_MODELS=0` |
+| SAM3 step timings | Each view's tracking time is split into detector calls, SAM3 session opens, prompts, propagation and the tracker's own work, saved as `timings['sam3.<step>']` and printed per view. Only measures; changes no results. | Only the `sam3_tracking` total |
 
 Resonance's runner also sends these settings with every match. They exist upstream too:
 `floor_fuel_track`, `airborne_corner_views`, `fuel_final_labels`, `announcer` and

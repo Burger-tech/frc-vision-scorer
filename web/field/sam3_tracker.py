@@ -687,13 +687,52 @@ def _mask_bbox(mask: np.ndarray) -> tuple[float, float, float, float] | None:
     return float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)
 
 
+class _TimedPredictor:
+    """Wraps a SAM 3 predictor and adds the wall time of every request to
+    ``stage_s`` (``req.<type>`` / ``stream.<type>``). Streams count only the
+    time spent inside the predictor, not the caller's per-frame work."""
+
+    def __init__(self, inner: Any, stage_s: dict) -> None:
+        self._inner = inner
+        self._stage_s = stage_s
+
+    def _add(self, key: str, seconds: float) -> None:
+        self._stage_s[key] = self._stage_s.get(key, 0.0) + seconds
+
+    def handle_request(self, request: dict):
+        t0 = time.perf_counter()
+        try:
+            return self._inner.handle_request(request)
+        finally:
+            self._add(f"req.{request.get('type', '?')}", time.perf_counter() - t0)
+
+    def handle_stream_request(self, request: dict):
+        key = f"stream.{request.get('type', '?')}"
+        gen = self._inner.handle_stream_request(request)
+        while True:
+            t0 = time.perf_counter()
+            try:
+                item = next(gen)
+            except StopIteration:
+                self._add(key, time.perf_counter() - t0)
+                return
+            self._add(key, time.perf_counter() - t0)
+            yield item
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
+
+
 class Sam3PredictorAdapter:
     """Expose a SAM 3 session predictor through the SAM2 predictor protocol,
     windowing the video into VRAM-sized chunk sessions internally."""
 
     def __init__(self, predictor: Any, chunk_frames: int = SAM3_CHUNK_FRAMES,
                  reseed_max_age: int | None = None) -> None:
-        self._predictor = predictor
+        # Seconds per predictor request type, for the job's timings
+        # (Resonance fork). Read and cleared with take_stage_seconds().
+        self.stage_s: dict[str, float] = {}
+        self._predictor = _TimedPredictor(predictor, self.stage_s)
         self._chunk_frames = max(int(chunk_frames), 16)
         # Boundary re-seed freshness, in tracked frames (SAM3_RESEED_MAX_AGE,
         # tuned at 5 fps; the pipeline passes it rescaled to the job's
@@ -716,6 +755,12 @@ class Sam3PredictorAdapter:
         # accumulated across chunks; shown as ``open=`` on chunk-closed lines.
         self.session_open_s_total = 0.0
         self.session_open_count = 0
+
+    def take_stage_seconds(self) -> dict[str, float]:
+        """Return the per-request seconds gathered so far and start over."""
+        out = dict(self.stage_s)
+        self.stage_s.clear()
+        return out
 
     # ── SAM2-protocol surface ────────────────────────────────────────
 

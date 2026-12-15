@@ -1004,6 +1004,22 @@ _DEFAULT_SAM2_CONFIG = "configs/sam2.1/sam2.1_hiera_l.yaml"
 _DEFAULT_SAM2_CKPT = "checkpoints/sam2.1_hiera_large.pt"
 
 
+def timed_fn(fn, stage_s: dict, key: str):
+    """``fn`` wrapped to add its wall time to ``stage_s[key]`` (Resonance
+    fork: per-step SAM3 timings). None stays None."""
+    if fn is None:
+        return None
+    import time as _time
+
+    def _timed(*args, **kwargs):
+        t0 = _time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            stage_s[key] = stage_s.get(key, 0.0) + (_time.perf_counter() - t0)
+    return _timed
+
+
 @contextmanager
 def _maybe_autocast(device: str):
     """Enter a torch.autocast context only when torch is available.
@@ -1403,6 +1419,10 @@ class MaskFieldTracker:
             frame are omitted from that frame's dict.
         """
         import os
+        stage_s = self.__dict__.setdefault("stage_s", {})
+        detect_fn = timed_fn(detect_fn, stage_s, "detect")
+        person_fn = timed_fn(person_fn, stage_s, "person")
+        motion_fn = timed_fn(motion_fn, stage_s, "motion")
         if os.path.isdir(frames_dir):
             frame_files = sorted(
                 f for f in os.listdir(frames_dir)
