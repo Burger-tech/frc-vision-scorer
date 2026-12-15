@@ -33,6 +33,12 @@ RunPod L40S, event 2026code, match qm1 each time, one GPU:
 | runner settings + `headless`, parallel views off | 929 s | 648 s | 92.5 |
 | all fork changes, parallel views off (repeat) | 929 s | 671 s | 92.7 |
 
+Two jobs on one L40S at once (two app processes sharing `SAM_PHASE_LOCK_FILE`,
+qm1 and qm2 started together): both finished in 1705 s. Run one after the
+other they take roughly 1050 s + 950 s of wall time, so the gain is about 15%,
+not worth teaching the swarm to run two jobs per pod yet. SAM3 tracking is
+the part that can't overlap.
+
 ## Keeping up with upstream
 
 ```bash
