@@ -70,6 +70,40 @@ def take(model: Any, frame: Any, conf: float) -> Optional[Any]:
     return filter_conf(res, conf)
 
 
+class DetectionFailure(RuntimeError):
+    """Abort selective tracking so the view can fall back to uniform SAM."""
+
+
+class AdaptiveBatch:
+    """Per-model backoff. Retry only the unprocessed suffix, outside the
+    exception handler so an OOM traceback cannot pin the failed tensors."""
+
+    def __init__(self, limit: int):
+        self.limit = max(1, limit)
+
+    def run(self, items, predict, batch=None):
+        out = []
+        while len(out) < len(items):
+            n = self.limit if batch is None else min(self.limit, max(1, batch))
+            block = items[len(out):len(out) + n]
+            try:
+                results = predict(block)
+                if len(results) != len(block):
+                    raise ValueError("model returned the wrong result count")
+            except Exception as exc:
+                if len(block) == 1:
+                    raise DetectionFailure(f"single-image inference failed: {exc}") from exc
+                # CUDA and ROCm can both report OOM as a plain RuntimeError.
+                oom = (isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError"
+                       or "out of memory" in str(exc).lower())
+                # Other batch-specific failures get one try on the scalar path.
+                self.limit = len(block) // 2 if oom else 1
+                print(f"  [batch] {type(exc).__name__}; retrying with batch={self.limit}")
+                continue
+            out.extend(results)
+        return out
+
+
 class FrameBatcher:
     """Reads frames and runs the batched models ahead of a sequential sweep.
 
@@ -89,17 +123,30 @@ class FrameBatcher:
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, read_workers))
         self._cache: dict = {}
         self.batches = 0
+        self._limits = [AdaptiveBatch(self.batch) for _ in self.models]
+        self._pending = None
+
+    def _read(self, lo):
+        return [self._pool.submit(self._imread, path)
+                for path in self.paths[lo:lo + self.batch]]
 
     def get(self, i: int):
         if i not in self._cache:
             self._cache.clear()   # sequential sweep: drop the previous batch
             lo = i - (i % self.batch)
             idxs = list(range(lo, min(lo + self.batch, len(self.paths))))
-            images = list(self._pool.map(self._imread, [self.paths[j] for j in idxs]))
+            if self._pending is None or self._pending[0] != lo:
+                futures = self._read(lo)
+            else:
+                futures = self._pending[1]
+            images = [future.result() for future in futures]
+            # Exactly one block ahead. Only JPEG reads run on workers, never GPU calls.
+            nxt = lo + self.batch
+            self._pending = (nxt, self._read(nxt)) if nxt < len(self.paths) else None
             ok = [k for k, im in enumerate(images) if im is not None]
             per_model = []
-            for (model, call), conf in zip(self.models, self.confs):
-                outs = call(model, [images[k] for k in ok]) if ok else []
+            for (model, call), conf, limit in zip(self.models, self.confs, self._limits):
+                outs = limit.run([images[k] for k in ok], lambda ims: call(model, ims))
                 per_model.append((model, conf, dict(zip(ok, outs))))
             for k, j in enumerate(idxs):
                 res = {id(m): (outs[k], conf) for m, conf, outs in per_model if k in outs}
@@ -108,7 +155,8 @@ class FrameBatcher:
         return self._cache.get(i, (None, {}))
 
     def close(self) -> None:
-        self._pool.shutdown(wait=False)
+        self._pool.shutdown(wait=True, cancel_futures=True)
+        self._pending = None
         self._cache.clear()
 
 
@@ -119,3 +167,12 @@ def embed_many(embedder: Any, frames_boxes: list) -> list:
     if callable(many):
         return many(frames_boxes)
     return [embedder.embed_batch(frame, boxes) for frame, boxes in frames_boxes]
+
+
+def embed_views(embedder, views):
+    """Fill S4 appearance vectors on the original detections before fusion."""
+    inputs = [(frame, [d.box for d, _ in pairs]) for frame, pairs in views]
+    vectors = embed_many(embedder, inputs)
+    for (_, pairs), row in zip(views, vectors, strict=True):
+        for (det, _), vector in zip(pairs, row, strict=True):
+            det.embedding = vector

@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 
 from web.students.paths import MODELS
+from web.batch_detect import AdaptiveBatch
 
 BACKBONE = "timm/vit_small_patch16_dinov3.lvd1689m"
 DEFAULT_CKPT = MODELS / "s4_embedder.pt"
@@ -234,6 +235,7 @@ class S4Embedder:
     def __init__(self, ckpt: Path = DEFAULT_CKPT, device: Optional[str] = None, half: bool = True):
         import torch
         self.torch = torch
+        self._batch = AdaptiveBatch(64)
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.net, self.ck = load_net(Path(ckpt), self.device)
         self.size = int((self.ck.get("input") or {}).get("size", SIZE))
@@ -247,13 +249,15 @@ class S4Embedder:
 
     def embed_crops(self, crops_bgr: Sequence[np.ndarray], batch: int = 64) -> np.ndarray:
         torch = self.torch
-        out = []
-        for i in range(0, len(crops_bgr), batch):
-            x = np.stack([letterbox(c, self.size) for c in crops_bgr[i:i + batch]])
+        def forward(block):
+            x = np.stack([letterbox(c, self.size) for c in block])
             x = torch.from_numpy(x).to(self.device, torch.float16 if self.half else torch.float32)
             with torch.inference_mode():
-                out.append(self.net(x).float().cpu().numpy())
-        return np.concatenate(out) if out else np.zeros((0, self.ck["dim"]), np.float32)
+                return self.net(x).float().cpu().numpy()
+
+        if not len(crops_bgr):
+            return np.zeros((0, self.ck["dim"]), np.float32)
+        return np.asarray(self._batch.run(crops_bgr, forward, batch))
 
     def embed_boxes(self, frame_bgr: np.ndarray, boxes) -> np.ndarray:
         """Cut robot boxes the way the checkpoint was trained (harvester 10% pad) and embed."""

@@ -275,16 +275,27 @@ RETIREMENT_FRAMES = 15
 BACKFILL_OVERLAP_IOS = float(sam3_env("BACKFILL_OVERLAP_IOS", "0.5"))
 
 
+def _binary_masks(logits):
+    """SAM3 gives us binary CPU tensors. Only threshold real SAM2 logits."""
+    if str(getattr(logits, "dtype", "")) not in ("bool", "torch.bool"):
+        logits = logits > 0
+    if hasattr(logits, "cpu"):
+        logits = logits.cpu().numpy()
+    return np.asarray(logits, dtype=bool)
+
+
 def mask_to_box(mask: np.ndarray) -> tuple[int, int, int, int] | None:
     """Return the tight bounding box of nonzero pixels as (x1, y1, x2, y2).
 
     x2 and y2 are exclusive maxima (one past the last pixel), consistent with
     Python slice notation.  Returns None if the mask contains no True pixels.
     """
-    ys, xs = np.where(mask)
-    if xs.size == 0:
+    import cv2
+    if not mask.size:
         return None
-    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    pixels = mask.view(np.uint8) if mask.dtype == np.bool_ else (mask != 0).view(np.uint8)
+    x, y, w, h = cv2.boundingRect(pixels)
+    return (x, y, x + w, y + h) if w else None
 
 
 def largest_connected_component(mask: np.ndarray) -> np.ndarray:
@@ -1633,7 +1644,7 @@ class MaskFieldTracker:
                 tracker_probs = rest[0] if rest else None
                 f_idx_int = int(f_idx)
                 # mask_logits may be a real torch tensor (N,1,H,W) or a stub.
-                bool_arr = (mask_logits > 0).cpu().numpy()
+                bool_arr = _binary_masks(mask_logits)
                 frame_entry: dict[int, dict] = {}
                 for i, obj_id in enumerate(obj_ids):
                     oid_int = int(obj_id)
@@ -1746,7 +1757,7 @@ class MaskFieldTracker:
                     f_idx, obj_ids, mask_logits, *rest = out
                     tracker_probs = rest[0] if rest else None
                     f_idx_int = int(f_idx)
-                    bool_arr = (mask_logits > 0).cpu().numpy()
+                    bool_arr = _binary_masks(mask_logits)
                     frame_entry: dict[int, dict] = {}
                     for i, obj_id in enumerate(obj_ids):
                         oid_int = int(obj_id)
@@ -2714,7 +2725,7 @@ class MaskFieldTracker:
                             f_idx, obj_ids, mask_logits, *rest = out
                             tracker_probs = rest[0] if rest else None
                             f_idx_int = int(f_idx)
-                            bool_arr = (mask_logits > 0).cpu().numpy()
+                            bool_arr = _binary_masks(mask_logits)
                             stored_this_frame = False
                             for i, obj_id in enumerate(obj_ids):
                                 oid_int = int(obj_id)
@@ -2875,6 +2886,9 @@ class MaskFieldTracker:
         import glob as _glob
 
         stage_s = self.__dict__.setdefault("stage_s", {})
+        from web.batch_detect import DetectionFailure
+        close_detector = getattr(detect_frame_fn, "close", None)
+        block_stats = getattr(detect_frame_fn, "stats", None)
         detect_frame_fn = timed_fn(detect_frame_fn, stage_s, "phase_a.detect")
         embed_frame_fn = timed_fn(embed_frame_fn, stage_s, "phase_a.embed")
 
@@ -2888,6 +2902,7 @@ class MaskFieldTracker:
         )
 
         predictor = self._predictor
+        collect = timed_fn(self._selective_collect, stage_s, "mask.collect")
 
         # -- Phase A: per-frame TBD over every exported frame --------------
         frame_paths = sorted(_glob.glob(os.path.join(frames_dir, "*.jpg")))
@@ -2895,34 +2910,45 @@ class MaskFieldTracker:
         tbd = TbdTracker(cfg)
         stopped = False
         app_frames = app_dets = 0
-        for i, path in enumerate(frame_paths):
-            try:
-                dets = detect_frame_fn(i, path) or []
-            except Exception:
-                dets = []
-            if (embed_frame_fn is not None and dets
-                    and getattr(cfg, "app_weight", 0.0) > 0.0):
-                boxes = [d[0] for d in dets]
+        try:
+            for i, path in enumerate(frame_paths):
                 try:
-                    embs = embed_frame_fn(i, path, boxes)
+                    dets = detect_frame_fn(i, path) or []
+                except DetectionFailure:
+                    raise
                 except Exception:
-                    embs = [None] * len(dets)
-                if embs is not None and len(embs) == len(dets):
-                    # (box, color, emb[, det_conf]): keep any 4th-slot
-                    # detector confidence (payload) the detect fn supplied.
-                    dets = [(d[0], d[1], e) + tuple(d[3:4])
-                            for d, e in zip(dets, embs)]
-                    app_frames += 1
-                    app_dets += sum(1 for e in embs if e is not None)
-            tbd.step(i, dets)
-            if progress_cb is not None:
-                try:
-                    progress_cb(i + 1, n_frames)
-                except Exception:
-                    pass
-            if should_stop is not None and should_stop():
-                stopped = True
-                break
+                    dets = []
+                if (embed_frame_fn is not None and dets
+                        and getattr(cfg, "app_weight", 0.0) > 0.0):
+                    boxes = [d[0] for d in dets]
+                    try:
+                        embs = embed_frame_fn(i, path, boxes)
+                    except Exception:
+                        embs = [None] * len(dets)
+                    if embs is not None and len(embs) == len(dets):
+                        # (box, color, emb[, det_conf]): keep any 4th-slot
+                        # detector confidence (payload) the detect fn supplied.
+                        dets = [(d[0], d[1], e) + tuple(d[3:4])
+                                for d, e in zip(dets, embs)]
+                        app_frames += 1
+                        app_dets += sum(1 for e in embs if e is not None)
+                tbd.step(i, dets)
+                if progress_cb is not None:
+                    try:
+                        progress_cb(i + 1, n_frames)
+                    except Exception:
+                        pass
+                if should_stop is not None and should_stop():
+                    stopped = True
+                    break
+        finally:
+            if callable(close_detector):
+                close_detector()
+            # Lookahead performs S4 inside the first detection of each block.
+            # Attribute it once, not to the cheap embedding-cache lookups.
+            if isinstance(block_stats, dict) and block_stats.get("embed"):
+                stage_s["phase_a.detect"] -= block_stats["embed"]
+                stage_s["phase_a.embed"] = stage_s.get("phase_a.embed", 0) + block_stats["embed"]
 
         history = tbd.history
 
@@ -3080,6 +3106,7 @@ class MaskFieldTracker:
                 # in ascending order; sam_used / budget are unchanged. With
                 # both knobs off this loop runs exactly one segment (today).
                 end_frame = episode_start + max_track
+                step_masks = timed_fn(machine.step, stage_s, "mask.step")
                 seg_start = episode_start
                 live = set(eager)
                 retired_at: dict = {}            # oid -> frame it was retired after
@@ -3099,13 +3126,13 @@ class MaskFieldTracker:
                             if last_fed is not None and f <= last_fed:
                                 continue             # never re-feed a frame
                             tracker_probs = rest[0] if rest else None
-                            masks_by_oid, probs_by_oid = self._selective_collect(
+                            masks_by_oid, probs_by_oid = collect(
                                 obj_ids, mask_logits, tracker_probs)
                             sam_used += 1
                             if f >= exempt_until:
                                 budget_used += 1
                             last_fed = f
-                            closed = machine.step(f, masks_by_oid, probs_by_oid)
+                            closed = step_masks(f, masks_by_oid, probs_by_oid)
                             if f >= exempt_until and budget_used >= budget_frames:
                                 # Budget hit mid-episode: stop the generator and
                                 # let outcomes() force-close every still-open
@@ -3233,10 +3260,7 @@ class MaskFieldTracker:
         :meth:`track`'s collection at the ``_record_chunk`` site. Empty masks are
         dropped so the ExitMachine reads a missing oid as dark. Real torch
         tensors go through ``.cpu().numpy()``; plain-numpy stubs skip it."""
-        bool_arr = (mask_logits > 0)
-        if hasattr(bool_arr, "cpu"):            # torch tensor / SAM3 adapter
-            bool_arr = bool_arr.cpu().numpy()
-        bool_arr = np.asarray(bool_arr)
+        bool_arr = _binary_masks(mask_logits)
         masks_by_oid: dict = {}
         probs_by_oid: dict = {}
         for i, obj_id in enumerate(obj_ids):

@@ -79,3 +79,24 @@ def test_lookahead_matches_one_at_a_time(monkeypatch, frames):
     assert seen4 == seen0                       # same cascade calls, same order, same motion pairs
     assert job4.robot_embedder.calls == [("many", 4), ("many", 4), ("many", 2)]
     assert all(c[0] == "one" for c in job0.robot_embedder.calls)
+
+
+@pytest.mark.parametrize("error", ["first", "oom"])
+def test_failed_batch_does_not_drop_or_duplicate_frames(monkeypatch, frames, error):
+    monkeypatch.setattr(app_mod, "_is_main_cam", lambda v: True)
+    ref, ref_seen = _job(monkeypatch, 0)
+    job, seen = _job(monkeypatch, 8)
+    calls = []
+
+    def person(ims, **kwargs):
+        calls.append(len(ims))
+        if error == "first" and len(calls) == 1:
+            raise RuntimeError("transient")
+        if error == "oom" and len(ims) > 2:
+            raise RuntimeError("CUDA out of memory")
+        return [None] * len(ims)
+
+    job.person_model = person
+    assert _sweep(job, frames) == _sweep(ref, frames)
+    assert seen == ref_seen
+    assert calls == ([8] + [1] * 10 if error == "first" else [8, 4] + [2] * 5)

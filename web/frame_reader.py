@@ -20,6 +20,13 @@ import cv2
 MAX_FORWARD = 240
 
 
+def read_selected(cap, keep: bool):
+    """Advance exactly one frame; do not materialize discarded frames as BGR."""
+    if keep or not hasattr(cap, "grab"):
+        return cap.read()
+    return cap.grab(), None
+
+
 class ForwardReader:
     """Reads frames of one video by index, decoding forward when it can."""
 

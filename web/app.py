@@ -173,9 +173,10 @@ from web.field.crop_buffer import CropBuffer
 from web.hud_util import select_coasting_ghosts, draw_dashed_box
 from web import hud_draw
 from web import hud_render
-from web.frame_export import FrameExporter
-from web.frame_reader import ForwardReader
+from web.frame_export import FrameExporter, validate_export
+from web.frame_reader import ForwardReader, read_selected
 from web import batch_detect
+from web.match_profile import profile_match
 from web.field.bumper import bumper_band_box, bumper_crop
 from web.field.zones import (
     inflate_zones,
@@ -3080,7 +3081,7 @@ class InferenceJob:
                     img, batch_state["pre"] = cv2.imread(frame_path), {}
                 batch_state["img"] = img
                 if img is None:
-                    return []
+                    raise batch_detect.DetectionFailure(f"unreadable export: {frame_path}")
                 # Payload: per-box detector confidence (never read by TBD).
                 det_confs: dict = {}
                 seed_kwargs = {"conf_out": det_confs}
@@ -3164,6 +3165,8 @@ class InferenceJob:
                 except Exception:
                     pass  # telemetry must never break detection
                 return out
+            except batch_detect.DetectionFailure:
+                raise
             except Exception as e:
                 # Phase A silences per-call errors; surface the first once.
                 if not err_state["warned"]:
@@ -3178,6 +3181,7 @@ class InferenceJob:
         # embeds every robot crop of the block in one call for
         # make_embed_frame_fn to hand out.
         ahead: dict = {}
+        stats = {"embed": 0.0}
         embs = self.__dict__.setdefault("_phase_a_embs", {})
         if not getattr(self.config, "sam3_parallel_views", False):
             embs.clear()   # one view at a time: nothing left from the last one
@@ -3203,7 +3207,9 @@ class InferenceJob:
             if want_embed and emb is not None:
                 items = [(p, img, [d[0] for d in o]) for p, o, img in block if img is not None and o]
                 try:
+                    t_embed = time.perf_counter()
                     vecs = batch_detect.embed_many(emb, [(img, boxes) for _p, img, boxes in items])
+                    stats["embed"] += time.perf_counter() - t_embed
                     for (p, _img, boxes), v in zip(items, vecs):
                         embs[(p, tuple(tuple(bx) for bx in boxes))] = v
                 except Exception as e:
@@ -3212,6 +3218,14 @@ class InferenceJob:
                         print(f"  [selective] batched embed error view={view.name}: {e}")
             return out
 
+        def close():
+            if batch_state.get("batcher") is not None:
+                batch_state["batcher"].close()
+                batch_state.clear()
+            ahead.clear()
+
+        detect_frame_fn.stats = stats
+        detect_frame_fn.close = close
         return detect_frame_fn
 
     def make_embed_frame_fn(self):
@@ -3369,6 +3383,10 @@ class InferenceJob:
                                     if self.config.selective_app_weight > 0.0
                                     else None),
                 )
+            except batch_detect.DetectionFailure as e:
+                await self._warn_degraded(self.tracker_tag.lower(),
+                                          f"Detector failed on {view.name}; retrying with uniform tracking: {e}")
+                view_tracks = None
             except TrackStopped:
                 # A user stop is NOT a selective failure: propagate it to the
                 # per-view stop handler rather than falling back to a full
@@ -3524,6 +3542,13 @@ class InferenceJob:
                   f"(sum of per-view {views_sum:.2f}s, "
                   f"{views_sum / max(wall, 1e-6):.2f}x overlap)")
 
+    def _tracking_only(self) -> bool:
+        # Scoring consumers always win. In particular the Kalman fallback
+        # below must still compute overhead detections for robot tracking.
+        return (getattr(self.config, "resonance_tracking_only", False)
+                and self.config.headless and not self.config.floor_fuel_track
+                and not self.config.announcer and not self.config.fuel_final_labels)
+
     def _start_analysis_prefetch(self, analysis_frames, device: str):
         """stream_analysis: start the SAM-independent loop-work prefetch on a
         worker thread (see web/analysis_prefetch.py) so it runs while the
@@ -3541,6 +3566,10 @@ class InferenceJob:
         )
         for note in plan.notes:
             print(f"  [stream] {note}")
+        tracking_only = self._tracking_only()
+        if tracking_only:
+            plan.ocr = False
+        batch_size = getattr(self.config, "analysis_batch", 1) if plan.gpu else 1
         if not plan.active or not analysis_frames:
             return None
 
@@ -3556,7 +3585,7 @@ class InferenceJob:
                 cap_pf.set(cv2.CAP_PROP_POS_FRAMES, frames[0])
                 fpos = frames[0]
                 while fpos <= frames[-1]:
-                    ok, fr = cap_pf.read()
+                    ok, fr = read_selected(cap_pf, fpos in want)
                     if not ok:
                         break
                     if fpos in want:
@@ -3571,23 +3600,22 @@ class InferenceJob:
                 # Private instances (same weights, same call kwargs as the
                 # loop): the SAM thread's detect_fn is using the job's own
                 # person_model concurrently.
-                main_m = YOLO(str(MODEL_PATH))
+                main_m = None if tracking_only else YOLO(str(MODEL_PATH))
                 main_imgsz = getattr(self, "main_det_imgsz", None)
                 person_m = YOLO(str(PROJECT_ROOT / "yolo26n.pt"))
 
                 def main_det(overhead):
-                    res = _predict_det(
-                        main_m, overhead, conf=DET_CONF_THRESHOLD,
-                        imgsz=main_imgsz,
-                    )
-                    return sv.Detections.from_ultralytics(res)
+                    kw = {"imgsz": main_imgsz} if main_imgsz is not None else {}
+                    results = main_m(overhead, conf=DET_CONF_THRESHOLD, verbose=False, **kw)
+                    dets = [sv.Detections.from_ultralytics(r) for r in results]
+                    return dets if batch_size > 1 else dets[0]
 
                 def person_det(view_frame):
-                    res = person_m(view_frame, classes=[0],
-                                   conf=DET_CONF_THRESHOLD, verbose=False)[0]
-                    d = sv.Detections.from_ultralytics(res)
-                    return [tuple(d.xyxy[i]) for i in range(len(d))]
-                return main_det, person_det
+                    results = person_m(view_frame, classes=[0], conf=DET_CONF_THRESHOLD, verbose=False)
+                    boxes = [[tuple(box) for box in sv.Detections.from_ultralytics(r).xyxy]
+                             for r in results]
+                    return boxes if batch_size > 1 else boxes[0]
+                return (None if tracking_only else main_det), person_det
 
         pf = AnalysisPrefetcher(
             read_frames,
@@ -3599,7 +3627,7 @@ class InferenceJob:
                    if plan.gpu else []),
             ocr_frames=ocr_frames_for(frames, OCR_FRAME_INTERVAL),
             ocr_fn=self.ocr_score if plan.ocr else None,
-            setup_gpu=setup_gpu,
+            setup_gpu=setup_gpu, batch_size=batch_size,
             should_stop=lambda: self._stopped,
         )
         self._analysis_prefetch = pf
@@ -11072,6 +11100,7 @@ class InferenceJob:
                      f"(saved as a new version applying from this match onward).")
         return error, needs
 
+    @profile_match
     async def process_video(self) -> None:
         """Main video processing pipeline"""
         cap = None
@@ -11715,7 +11744,7 @@ class InferenceJob:
                     local_idx = 0
                     last_export_frame = all_frames[-1]
                     while fpos <= last_export_frame:
-                        ok, fr = cap_pre.read()
+                        ok, fr = read_selected(cap_pre, fpos in export_frame_set)
                         if not ok:
                             break
                         if fpos in export_frame_set:
@@ -11892,6 +11921,10 @@ class InferenceJob:
                     self.robot_embedder = None
             if self.use_mask_tracker:
                 self._raise_if_stopped()  # phase boundary: after model load
+                if _exporter.failed:
+                    raise OSError("Failed to write tracking frames; refusing misaligned replay")
+                for name, directory in view_dirs.items():
+                    validate_export(directory.name, len(view_plans[name].source_frames))
                 # stream_analysis: precompute the loop's SAM-independent work
                 # (OCR / main YOLO / person det) while the views propagate.
                 # Returns None with the knob OFF.
@@ -12842,21 +12875,20 @@ class InferenceJob:
             # stream_analysis prefetch cache (None with the knob OFF: every
             # site below then takes its original inline path).
             _pf = self._analysis_prefetch
+            tracking_only = self._tracking_only()
             _MISS = _PREFETCH_MISS
             _prev_raw_frame = None
             _prev_raw_fn = -2
             _prev2_raw_frame = None     # fi-2: launch-detector fallback when fi-1 is a copy of fi
             _prev2_raw_fn = -3
-            while True:
+            need_raw = self._floor_fuel_tracker is not None or self._airborne_ball_tracker is not None
+            while frame_num <= last_processing_frame:
                 with self._stage("loop.decode"):
-                    ret, frame = cap.read()
+                    ret, frame = read_selected(cap, need_raw or frame_num in analysis_frame_set)
                 if not ret:
                     break
-                if frame_num > last_processing_frame:
-                    break
-                
                 if frame_num not in analysis_frame_set:
-                    if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
+                    if need_raw and (frame_num + 1 in analysis_frame_set or frame_num + 2 in analysis_frame_set):
                         _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                         _prev_raw_frame = frame
                         _prev_raw_fn = frame_num
@@ -12890,20 +12922,20 @@ class InferenceJob:
                 # Crop overhead portion
                 overhead_frame = frame[:self.overhead_height, :]
                 
-                # Existing 3-class YOLO intentionally feeds fuel/hub detection
-                # and their HUD annotations; robots come from the bumper model.
-                with self._stage("loop.yolo_main"):
-                    detections = _pf.take_main(frame_num) if _pf is not None else _MISS
-                    if detections is _MISS:
-                        results = _predict_det(
-                            self.model, overhead_frame, conf=DET_CONF_THRESHOLD,
-                            imgsz=getattr(self, "main_det_imgsz", None),
-                        )
-                        detections = sv.Detections.from_ultralytics(results)
-                
-                # Update hub positions (alliance assignment is static from setup)
-                self.update_hub_positions(detections)
-                
+                # With mask evidence, main YOLO only feeds scoring and the HUD.
+                detections = None
+                if not tracking_only or not self.use_mask_tracker:
+                    with self._stage("loop.yolo_main"):
+                        detections = _pf.take_main(frame_num) if _pf is not None else _MISS
+                        if detections is _MISS:
+                            results = _predict_det(
+                                self.model, overhead_frame, conf=DET_CONF_THRESHOLD,
+                                imgsz=getattr(self, "main_det_imgsz", None),
+                            )
+                            detections = sv.Detections.from_ultralytics(results)
+                    if not tracking_only:
+                        self.update_hub_positions(detections)
+
                 # ---- Multi-camera field-space tracking ----
                 # Views that feed fusion / tracking / identity at this frame: a
                 # corner past its active_until_frame (2025 endgame re-tile) is
@@ -12919,6 +12951,7 @@ class InferenceJob:
                     _mf_src = self._clef_mf_enabled()
                     if self.use_mask_tracker:
                         export_scale = self.sam3_export_scale
+                        s4_views = []
                         for view in frame_views:
                             paired = []
                             view_raw = self.tracker_raw.get(view.name, {})
@@ -13059,9 +13092,12 @@ class InferenceJob:
                                         # S4's own crop rule: unmasked, box + 10%
                                         # pad on the FULL-RES view frame (what
                                         # the harvester crops were cut from).
-                                        det_embeds = self.robot_embedder.embed_batch(
-                                            view_frame,
-                                            [c[1] for c in embed_candidates])
+                                        if self.config.analysis_batch > 1:
+                                            # Populate the FieldDetections before fusion, in view order.
+                                            s4_views.append((view_frame, paired))
+                                        else:
+                                            det_embeds = self.robot_embedder.embed_batch(
+                                                view_frame, [c[1] for c in embed_candidates])
                                     else:
                                         det_embeds = self.robot_embedder.embed_batch(
                                             small_frame,
@@ -13105,6 +13141,9 @@ class InferenceJob:
                             per_camera[view.name] = paired
                             person_boxes_by_cam[view.name] = person_boxes
                             person_evidence_boxes_by_cam[view.name] = person_boxes_all
+                        if s4_views:
+                            with self._stage("loop.embed"):
+                                batch_detect.embed_views(self.robot_embedder, s4_views)
                     else:
                         for view in frame_views:
                             # overhead YOLO = main-camera pixels (any main slice)
@@ -13477,13 +13516,14 @@ class InferenceJob:
 
                 # Ball trajectory tracking — link ball detections across frames
                 # and detect when balls enter hubs (with trajectory-based shooter ID)
-                self.update_ball_trajectories(detections, processed_frame_num)
+                if not tracking_only:
+                    self.update_ball_trajectories(detections, processed_frame_num)
                 
                 # OCR AUTHORITATIVE SCORING:
                 # a single valid OCR read (close to previous read) becomes the score.
                 # Trajectories are used only for per-robot attribution.
                 with self._stage("loop.ocr"):
-                    if processed_frame_num >= 10 and processed_frame_num % OCR_FRAME_INTERVAL == 0:
+                    if not tracking_only and processed_frame_num >= 10 and processed_frame_num % OCR_FRAME_INTERVAL == 0:
                         if processed_frame_num <= 20:
                             print(f"  [DEBUG] OCR regions: {self.ocr_regions}")
                             print(f"  [DEBUG] overhead_frame shape: {overhead_frame.shape}")
@@ -13524,7 +13564,7 @@ class InferenceJob:
                     )
                 if getattr(self, "_floor_fuel_err_pending", None):
                     await self._flush_floor_fuel_warnings()
-                if (frame_num + 1) in analysis_frame_set or (frame_num + 2) in analysis_frame_set:
+                if need_raw and (frame_num + 1 in analysis_frame_set or frame_num + 2 in analysis_frame_set):
                     _prev2_raw_frame, _prev2_raw_fn = _prev_raw_frame, _prev_raw_fn
                     _prev_raw_frame = frame.copy()
                     _prev_raw_fn = frame_num
@@ -13901,6 +13941,7 @@ class InferenceJob:
                     self.identity_diagnostics.gauge(
                         "deferred_attributions", len(self.deferred_attributions)
                     )
+                    _identity_t0 = time.perf_counter()
                     if BACKWARD_CONFIRM_ENABLED:
                         try:
                             self._reresolve_replay_frames()
@@ -13937,6 +13978,7 @@ class InferenceJob:
                         self._apply_label_fill(rec, summary)
                     except Exception as e:
                         print(f"[label-fill] skipped: {e}")
+                    timings["identity.final"] = round(time.perf_counter() - _identity_t0, 2)
                     # announcer knob: after window labels (which has usually
                     # started the local judge already); never raises, a failure
                     # is a degradation warning that rides with the replay.
@@ -13967,11 +14009,18 @@ class InferenceJob:
                     # review can see a run that only looks clean.
                     summary["degradation_warnings"] = [
                         dict(w) for w in (getattr(self, "degradation_warnings", None) or [])]
+                    # Preserve the early websocket duration as core; the persistent
+                    # processing time includes team labels and replay finalization.
+                    self.match_profile.record(timings)
+                    summary["processing_sec"] = timings["total"]
+                    _save_t0 = time.perf_counter()
                     artifacts = rec.finalize(
                         status=status,
                         summary=summary,
                         diagnostics=getattr(self, "identity_diagnostics", None),
                     )
+                    timings["replay.finalize"] = round(time.perf_counter() - _save_t0, 2)
+                    self.match_profile.record(timings)
                     import json as _json
                     from datetime import datetime as _dt
                     await database.insert_replay({

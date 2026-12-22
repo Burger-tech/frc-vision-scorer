@@ -79,7 +79,7 @@ from typing import Any
 
 import numpy as np
 
-from web.field.mask_tracker import MaskFieldTracker
+from web.field.mask_tracker import MaskFieldTracker, mask_to_box
 
 # Frames per SAM3 session window. ~14 MB GPU/frame: 200 frames ≈ 2.8 GB video
 # residency, leaving headroom for the model and a co-resident vLLM reader.
@@ -681,10 +681,8 @@ def _probe_image_size(path: str) -> tuple[int, int]:
 
 def _mask_bbox(mask: np.ndarray) -> tuple[float, float, float, float] | None:
     """xyxy bbox of a binary mask, or None when empty."""
-    ys, xs = np.nonzero(mask)
-    if ys.size == 0:
-        return None
-    return float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)
+    box = mask_to_box(mask)
+    return tuple(map(float, box)) if box is not None else None
 
 
 class _TimedPredictor:
@@ -1243,7 +1241,7 @@ class Sam3PredictorAdapter:
             yield (
                 global_idx,
                 obj_ids,
-                torch.as_tensor(masks, dtype=torch.float32),
+                torch.as_tensor(masks if masks.dtype == np.bool_ else masks > 0),
                 probs,
             )
 

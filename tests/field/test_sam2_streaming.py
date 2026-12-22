@@ -142,10 +142,16 @@ class TestSAM2Streaming(unittest.TestCase):
                 assert job.use_mask_tracker is False
                 assert not hasattr(job, "fused_registry")
 
+    def test_sam2_precomputation_and_lookup(self):
+        self._precomputation(False)
+
+    def test_tracking_only_skips_scoring_not_robot_tracking(self):
+        self._precomputation(True)
+
     @patch("web.app.YOLO")
-    @patch("web.app.RobotEmbedder")
+    @patch("web.app.make_robot_embedder")
     @patch("web.field.mask_tracker.MaskFieldTracker")
-    def test_sam2_precomputation_and_lookup(self, mock_sam2_tracker_cls, mock_embedder_cls, mock_yolo):
+    def _precomputation(self, tracking_only, mock_sam2_tracker_cls, mock_embedder_cls, mock_yolo):
         """Verify the SAM2 pre-computation pass runs and lookups are performed in the loop."""
         # Force YOLO calls to return our MockBoxes
         mock_yolo_result = MagicMock()
@@ -164,8 +170,15 @@ class TestSAM2Streaming(unittest.TestCase):
         mock_model_instance.names = {0: "blue_bumper", 1: "red_bumper"}
         mock_yolo.return_value = mock_model_instance
         
-        job = InferenceJob("test_job", "/mock/path/video.mp4", config=SAM2_CFG)
-        
+        # This fixture supplies uniform track() results, not track_selective().
+        cfg = JobConfig({"tracking_backend": "sam2", "selective_mask_prop": False,
+                         "stream_analysis": False, "floor_fuel_track": False,
+                         "announcer": False, "fuel_final_labels": False,
+                         "resonance_tracking_only": tracking_only, "analysis_batch": 4 if tracking_only else 1})
+        job = InferenceJob("test_job", "/mock/path/video.mp4", config=cfg)
+        job.ocr_score = MagicMock(return_value=None)
+        job.update_ball_trajectories = MagicMock()
+
         # Mock views
         mock_view = MagicMock()
         mock_view.name = "main"
@@ -319,6 +332,10 @@ class TestSAM2Streaming(unittest.TestCase):
             # Verify DINOv2 embedding was extracted during the loop
             # (one batched forward pass per view instead of per-object embed()).
             mock_embedder.embed_batch.assert_called()
+            assert job.ocr_score.called == (not tracking_only)
+            assert job.update_ball_trajectories.called == (not tracking_only)
+            assert ("loop.yolo_main" in job.timings) == (not tracking_only)
+            assert job.status == "completed"
 
 
 def test_debug_tasks_endpoint_reports_running_task_stacks():

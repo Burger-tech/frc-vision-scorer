@@ -326,6 +326,9 @@ KNOBS = [
     # detector and person model on this many frames per GPU call (0 = one
     # frame at a time, as upstream). web/batch_detect.py.
     Knob("phase_a_batch", "PHASE_A_BATCH", int, 0, min=0, max=64, section="Tracking backend"),
+    # Analysis YOLO uses a separate budget: these frames are full resolution
+    # and share the GPU with SAM. 1 also restores per-camera S4 calls.
+    Knob("analysis_batch", "ANALYSIS_BATCH", int, 1, min=1, max=16, section="Tracking backend"),
     # Resonance fork: selective_sam_budget_frac applies to teleop only; auto
     # (plus selective_spare_auto_seconds) always gets full SAM.
     Knob("selective_spare_auto", "SELECTIVE_SPARE_AUTO", bool, False, section="Tracking backend"),
@@ -1602,6 +1605,9 @@ KNOBS = [
     # post-render that otherwise competes with the next job. HEADLESS=0 to
     # draw and stream as upstream does.
     Knob("headless", "HEADLESS", bool, True, section="Streaming & output"),
+    # Opt in only for position/identity consumers, never interactive scoring.
+    Knob("resonance_tracking_only", "RESONANCE_TRACKING_ONLY", bool, False,
+         section="Streaming & output"),
     # Hybrid floor-fuel density + cluster + individual piece tracking (2026 REBUILT,
     # docs/superpowers/specs/2026-11-28-floor-fuel-tracking-design.md). Writes
     # floor_fuel.json.gz alongside meta.json and overlays the hybrid heatmap +

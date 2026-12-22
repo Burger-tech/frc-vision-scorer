@@ -26,7 +26,41 @@ Resonance's runner also sends these settings with every match. They exist upstre
 keeps `sam3_parallel_views` off: on qm1 it lost a fifth of the robot coverage in auto and was
 slower than tracking the views one after another.
 
-## Measured
+## Resonance match profile
+
+The Resonance runner sets `RESONANCE_MATCH_PROFILE=1` for live processing. The local
+or RunPod job driver checks the **running** app's `/api/settings` before submission.
+It sets only advertised options, never edits the saved swarm, and respects explicit
+job overrides. Old drivers ignore the flag. If settings are unavailable, processing
+uses the original job config.
+
+- `resonance_tracking_only=true` skips the scoring detector, hub updates, ball
+  attribution and score OCR. Use this only for scouting: replay scores are zero,
+  not official scores. It requires headless mode with floor fuel, announcer and
+  final fuel labels off. Clock scanning, team-number reads, window labels, person
+  detection and the Kalman fallback's main robot detector still run.
+- `analysis_batch=4` batches the analysis prefetch detectors by model and image
+  shape and groups full-resolution S4 crops across cameras before fusion. This is
+  separate from `phase_a_batch=16`. To compare with the previous pipeline, submit
+  `analysis_batch=1` and `resonance_tracking_only=false` in the job config.
+- The Phase A sweep reads at most one extra block of JPEGs while inferring. Models
+  reduce their own batch sizes on memory pressure. A terminal detector failure
+  warns and retries the view using uniform tracking. A missing export stops the job
+  before a filename gap can shift source timestamps. Unused intermediate frames
+  advance without BGR conversion unless raw fuel tracking needs them.
+
+For comparisons use the same videos, hardware and warmed models. Check per-team
+coverage in auto and teleop, unidentified time, swaps and path gaps, not just speed.
+The websocket still reports the core processing time. Replay `timings.core` preserves
+that measurement. The metadata file measures through final labeling; the database's
+`processing_sec` / `timings.total` also includes saving the replay (`replay.finalize`).
+The driver's `wall_final_s` includes submission and waiting for the replay.
+`identity.final` includes window labels. `torch.compile` measures lazy Dynamo compile
+scopes when available. `peak.rss_mib` and `peak.torch_vram_mib` are half-second
+samples of process RSS and torch allocations, not whole-card measurements. These
+counters include concurrent work in the same process. Stages overlap; don't sum them.
+
+## Measured (before the match profile)
 
 RunPod L40S, event 2026code, match qm1 each time, one GPU:
 

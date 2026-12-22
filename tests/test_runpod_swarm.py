@@ -833,6 +833,31 @@ def test_run_lock_blocks_a_second_dispatcher(tmp_path):
         pass
 
 
+def test_resonance_profile_negotiated_by_driver_not_saved_swarm(monkeypatch):
+    import pod_job
+    from web.job_config import JobConfig, describe_knobs
+
+    args = dict(video="v", match_key="k", event="e", label="l", config={}, out="a/b", log="a/c")
+    monkeypatch.delenv("RESONANCE_MATCH_PROFILE", raising=False)
+    assert "RESONANCE_MATCH_PROFILE" not in cli.pod_job_command(**args)
+    cfg = {}
+    monkeypatch.setattr(pod_job, "http_json", lambda *a, **k: {"knobs": describe_knobs()})
+    pod_job.apply_match_profile(cfg, "http://unused")
+    assert not cfg
+    monkeypatch.setenv("RESONANCE_MATCH_PROFILE", "1")
+    assert "RESONANCE_MATCH_PROFILE=1 setsid" in cli.pod_job_command(**args)
+    pod_job.apply_match_profile(cfg, "http://unused")
+    assert JobConfig(cfg).resonance_tracking_only and JobConfig(cfg).analysis_batch == 4
+    cfg = {"analysis_batch": 1, "resonance_tracking_only": False}
+    pod_job.apply_match_profile(cfg, "http://unused")
+    assert cfg == {"analysis_batch": 1, "resonance_tracking_only": False}
+    for response in ({"knobs": [{"name": "phase_a_batch"}]}, None):
+        monkeypatch.setattr(pod_job, "http_json", lambda *a, **k: response)
+        cfg = {}
+        pod_job.apply_match_profile(cfg, "http://unused")
+        assert not cfg
+
+
 def test_pod_job_command_quotes_paths():
     cmd = cli.pod_job_command(video="/v/a b.mp4", match_key="k", event="e", label="l", config={},
                               out="/w/jobs dir/x;rm -rf.json", log="/w/l og.log", profile=False)

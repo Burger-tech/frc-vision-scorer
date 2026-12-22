@@ -99,6 +99,23 @@ def http_json(url: str, body: dict | None = None, timeout: float = 300) -> dict:
         return json.loads(r.read())
 
 
+def apply_match_profile(cfg: dict, base: str) -> None:
+    """Negotiate against the running app, not the checkout or a saved swarm."""
+    if os.getenv("RESONANCE_MATCH_PROFILE") != "1":
+        return
+    try:
+        settings = http_json(f"{base}/api/settings", timeout=5)
+        names = {k["name"] for k in settings["knobs"]}
+    except Exception:
+        return  # legacy/offline settings endpoint: keep the original job exactly
+    if "resonance_tracking_only" in names:
+        cfg.setdefault("resonance_tracking_only", True)
+    if "analysis_batch" in names:
+        # Full-resolution prefetch shares VRAM with SAM. Start conservatively;
+        # each model backs off independently under pressure (also on ROCm).
+        cfg.setdefault("analysis_batch", 4)
+
+
 def replay_row(job_id: str) -> dict | None:
     db = APP / "frc_scorer.db"
     try:
@@ -195,11 +212,12 @@ def main() -> int:
 
     cfg = json.loads(a.config_json)
     cfg.setdefault("auto_period_only", False)   # full match
+    base = f"http://{a.host}"
+    apply_match_profile(cfg, base)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     rec = Recorder(out, {"label": a.label, "config": cfg, "match_key": a.match_key,
                          "pid": os.getpid(), "status": "starting", "started_at": time.time()})
-    base = f"http://{a.host}"
     prof = None
     # setsid'd + nohup'd: SIGHUP never arrives, but a `kill` must still stop
     # py-spy / nvidia-smi (finally below) instead of orphaning them.
