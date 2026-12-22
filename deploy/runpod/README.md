@@ -553,10 +553,12 @@ replaced by `__` (`/workspace/batch/jobs/Q3__2026cur_qm8.a1.json`). Video
 uploads are per match, so every config of one match shares one upload.
 
 * `--restart-each` (any dispatching command) restarts the member's app
-  server before every job (`serve.sh restart`, which waits for :8004). The
-  app leaks about 0.7 GB of CUDA tensors per job, and after a few jobs
-  tracking changes, so without a restart job order confounds a config
-  comparison. It is on by default for sweeps on pods and off otherwise.
+  server before every job (`serve.sh restart`, which waits for :8004), so
+  each job starts from a fresh process. It used to hide a leak of about
+  0.7 GB of CUDA tensors per job that changed tracking after a few jobs;
+  that was fixed in 9d700812 and each job now logs `[gpu] job … end:
+  allocated=…` to show it stays flat. It is on by default for sweeps on pods
+  and off otherwise.
 * `--local` (on `run`, `sweep run` and `live`) dispatches to the local app
   at `http://127.0.0.1:8004` instead of pods. `pod_job.py` runs here as a
   subprocess (`--no-profile`, `--app-dir` = the main checkout, whose DB and

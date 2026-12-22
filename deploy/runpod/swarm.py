@@ -667,8 +667,8 @@ def new_run(plan: dict, pods: list, config: dict | None = None, policy: str = "b
     """Run state. ``policy`` names the assignment policy (POLICIES);
     ``pod_config`` overrides the run config per pod; ``open`` = more items
     may still arrive (live sources), so idle pods wait; ``restart_each`` =
-    restart the member's app server before every job (the ~0.7 GB/job CUDA
-    leak would otherwise make job order a confounder)."""
+    restart the member's app server before every job, so each job starts from
+    a fresh process (it once hid a ~0.7 GB/job CUDA leak, fixed in 9d700812)."""
     run = {"plan_id": plan["id"], "event": plan.get("event"), "config": config or {},
            "pod_config": dict(pod_config or {}), "policy": policy, "open": False,
            "restart_each": bool(restart_each),
@@ -1558,7 +1558,8 @@ def _process_item(ctx: RunCtx, m: dict, key: str) -> tuple[bool, dict]:
             ctx.sleep(ctx.poll_s)
         cfg = job_config(run, pod, key)
         if run.get("restart_each"):
-            # fresh server per job: the ~0.7 GB/job CUDA leak shifts tracking
+            # fresh server per job (once needed for a ~0.7 GB/job CUDA leak that shifted tracking;
+            # fixed in 9d700812, kept so a sweep's jobs share no process state)
             # after a few jobs, so job order would confound a config sweep
             R(lambda: T.restart(m, out), "restart server")
             with sw.lock:
@@ -1875,9 +1876,8 @@ def run_pods(sw: Swarm, args) -> list:
 
 def warn_local_restart(args, restart_each: bool) -> None:
     if getattr(args, "local", False) and not restart_each:
-        print("WARNING: --local without --restart-each: the local app keeps its ~0.7 GB/job CUDA leak "
-              "between jobs, so job ORDER may confound config comparisons (pass --restart-each to "
-              "restart :8004 before every job)")
+        print("NOTE: --local without --restart-each: jobs share one app process (the per-job VRAM leak "
+              "was fixed in 9d700812; pass --restart-each to restart :8004 before every job)")
 
 
 def drive_run(sw: Swarm, args, run: dict, pods: list, rerun: str, *, ctx: "RunCtx | None" = None,
@@ -2630,7 +2630,7 @@ def add_member_flags(q) -> None:
                    help="dir holding the local app's frc_scorer.db + web/replays (default main checkout)")
     g = q.add_mutually_exclusive_group()
     g.add_argument("--restart-each", dest="restart_each", action="store_true", default=None,
-                   help="restart the member's app server before EVERY job (the ~0.7 GB/job CUDA leak "
-                        "otherwise shifts tracking after a few jobs). Default: ON for sweeps on pods, "
+                   help="restart the member's app server before EVERY job, so jobs share no process state "
+                        "(the old ~0.7 GB/job CUDA leak is fixed). Default: ON for sweeps on pods, "
                         "OFF otherwise (and OFF for --local: it restarts :8004 itself)")
     g.add_argument("--no-restart-each", dest="restart_each", action="store_false")

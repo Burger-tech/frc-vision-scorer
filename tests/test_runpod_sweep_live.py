@@ -386,7 +386,7 @@ def test_local_backend_runs_sweep_with_fake_pod_job_then_scores(tmp_path, monkey
         out = capsys.readouterr().out
     finally:
         srv.shutdown()
-    assert rc == 0 and "WARNING: --local without --restart-each" in out
+    assert rc == 0 and "NOTE: --local without --restart-each" in out
     sw = swarm.Swarm.load("loc")
     run = sw.data["run"]
     assert swarm.run_counts(run)["done"] == 3 and not run["restart_each"]
