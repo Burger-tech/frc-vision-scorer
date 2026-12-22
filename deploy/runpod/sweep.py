@@ -4,9 +4,10 @@ Why one config per pod: pods differ in speed and host, so mixing configs on
 a pod (or one config over several pods) would mix those differences into the
 comparison. Every item is a (config, match) pair keyed "<config_id>/<match_key>";
 the ``pinned`` policy gives config i to pod i (with fewer pods than configs, a
-pod that finishes takes the next whole config). The ~0.7 GB/job CUDA leak in
-the app server shifts tracking after a few jobs, so sweep runs restart the
-server before every job by default (``--no-restart-each`` to skip).
+pod that finishes takes the next whole config). Sweep runs restart the app
+server before every job by default, so each job starts from a fresh process
+(``--no-restart-each`` to skip). This used to work around a ~0.7 GB/job CUDA
+leak, fixed in 9d700812; it is now isolation, not a necessity.
 
     swarm sweep evalset --out FILE [--auto] [--add MATCH_KEY ...]   eval matches + videos + truths
     swarm sweep plan    --name N --evalset FILE --configs FILE       validate, write the work list
