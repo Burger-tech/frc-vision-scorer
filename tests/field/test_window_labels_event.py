@@ -631,6 +631,26 @@ def test_deinterlace_on_counts_combed_tiles_and_changes_what_is_sent():
     assert res["stats"]["tiles_deinterlaced"] == 0 and prog_on.payloads == prog_off.payloads
 
 
+def test_parallel_prep_preserves_payload_bytes_order_and_labels(monkeypatch):
+    monkeypatch.setattr(wl, "REQUEST_BATCH", 5)
+    frames = _frames({"B1": _still(range(20)), "B2": _still(range(20), (9.0, 6.0))}, 20)
+    serial, parallel = [Recording(team_p={"3128": 0.9}) for _ in range(2)]
+    ref = _run_src(frames, serial, _combed_source, deinterlace=True)
+    got = _run_src(frames, parallel, _combed_source, deinterlace=True, crop_workers=3)
+    assert got["aborted"] is None and len(serial.asked) > 1
+    assert serial.asked == parallel.asked and serial.payloads == parallel.payloads
+    assert got["stats"].pop("video_s") >= 0 and got["stats"].pop("payload_s") >= 0
+    assert got == ref
+
+
+def test_parallel_lineup_keeps_golden_results():
+    result = _golden(crop_workers=3)
+    for scenario in result.values():
+        scenario["stats"].pop("video_s")
+        scenario["stats"].pop("payload_s")
+    assert result == _golden()
+
+
 def test_digit_calls_cached_with_deinterlace_off_are_not_reused_when_on_and_vice_versa():
     frames = _frames({"B1": _still(range(20))}, 20)
     for made_on in (False, True):

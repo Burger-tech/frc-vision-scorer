@@ -1155,6 +1155,19 @@ def test_knob_off_clef_payload_is_byte_identical(monkeypatch, tmp_path):
     assert on._mf_counts["single"] == 1 and on._mf_counts["multi"] == 0
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_multiframe_registers_only_selected_crops(monkeypatch, tmp_path, enabled):
+    _install(monkeypatch, FakeCF(_ok(_mf_answers())))
+    job = _mf_read_job(tmp_path)
+    job.config.bumper_deinterlace = enabled
+    register = MagicMock(wraps=app_module.deinterlace_crop)
+    monkeypatch.setattr(app_module, "deinterlace_crop", register)
+    fused, _ = _run_frames(job, range(0, 181, 6))
+    register.assert_not_called()
+    _read(job, fused, 180)
+    assert register.call_count == (4 if enabled else 0)  # newest plus three earlier crops
+
+
 def test_multiframe_read_sends_newest_plus_buffered_frames(monkeypatch, tmp_path):
     fake = _install(monkeypatch, FakeCF(_ok(_mf_answers({"4786": 0.97, "none": 0.03}))))
     job = _mf_read_job(tmp_path)

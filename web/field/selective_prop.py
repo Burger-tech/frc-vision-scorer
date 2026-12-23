@@ -8,7 +8,7 @@ competitor for the same detection (paper Eq. 1) -- is the ambiguity signal that
 Task 3's window finder consumes to decide where expensive SAM3 mask propagation
 is actually needed.
 
-Pure logic: numpy + scipy.optimize.linear_sum_assignment only. No torch, no GPU.
+CPU logic: numpy, scipy assignment and OpenCV mask bounds. No torch, no GPU.
 Determinism: tracks are iterated in oid order (cost-matrix rows), detections in
 input order (columns); nothing depends on RNG or wall-clock.
 """
@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+
+from web.field.mask_tracker import mask_to_box
 
 # Cost assigned to a track/detection pair whose expanded boxes do not overlap.
 # Large but finite so linear_sum_assignment stays well-conditioned; any such
@@ -425,25 +427,7 @@ def _pixels_in_box(mask: np.ndarray, box) -> int:
     x2 = min(w, int(x2)); y2 = min(h, int(y2))
     if x2 <= x1 or y2 <= y1:
         return 0
-    return int(mask[y1:y2, x1:x2].sum())
-
-
-def _mask_bbox(mask: np.ndarray):
-    """Tight ``(x1, y1, x2, y2)`` bbox (x2/y2 exclusive) or None if empty."""
-    ys, xs = np.where(mask)
-    if xs.size == 0:
-        return None
-    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-
-
-def _near_border(mask: np.ndarray, frame_hw, margin_px: int) -> bool:
-    """True when the mask's bbox comes within ``margin_px`` of any frame edge."""
-    bbox = _mask_bbox(mask)
-    if bbox is None:
-        return False
-    h, w = frame_hw
-    x1, y1, x2, y2 = bbox
-    return x1 < margin_px or y1 < margin_px or (w - x2) < margin_px or (h - y2) < margin_px
+    return int(np.count_nonzero(mask[y1:y2, x1:x2]))
 
 
 def _box_near_border(box, frame_hw, margin_px: int) -> bool:
@@ -453,13 +437,21 @@ def _box_near_border(box, frame_hw, margin_px: int) -> bool:
     return x1 < margin_px or y1 < margin_px or (w - x2) < margin_px or (h - y2) < margin_px
 
 
-def _pixel_iou(a: np.ndarray, b: np.ndarray) -> float:
-    """IoU of two bool masks; 0.0 when the union is empty."""
-    inter = int(np.logical_and(a, b).sum())
-    if inter == 0:
+@dataclass
+class _MaskStats:
+    mask: np.ndarray
+    box: tuple
+    area: int
+
+
+def _pixel_iou(a: _MaskStats, b: _MaskStats) -> float:
+    """Only pixels inside both tight rectangles can contribute."""
+    x, y = max(a.box[0], b.box[0]), max(a.box[1], b.box[1])
+    r, d = min(a.box[2], b.box[2]), min(a.box[3], b.box[3])
+    if x >= r or y >= d:
         return 0.0
-    union = int(np.logical_or(a, b).sum())
-    return inter / union if union > 0 else 0.0
+    inter = int(np.count_nonzero(a.mask[y:d, x:r] & b.mask[y:d, x:r]))
+    return inter / (a.area + b.area - inter)
 
 
 # -- window finder -----------------------------------------------------------
@@ -667,13 +659,10 @@ class ExitMachine:
         self._last_frame: int | None = None
 
     # -- per-frame settle candidate -----------------------------------------
-    def _settle_candidate(self, frame_idx: int, mask: np.ndarray):
+    def _settle_candidate(self, frame_idx: int, mask: np.ndarray, total: int):
         """The single oid whose isolated, unambiguous TBD box contains the mask
         (IoMA >= ioma_exit), or None when the frame does not cleanly settle."""
         frame_obs = self.history.get(frame_idx, {})
-        total = int(mask.sum())
-        if total == 0:
-            return None
         qualifying = [j for j in sorted(frame_obs)
                       if _pixels_in_box(mask, frame_obs[j].box) / total >= self.cfg.ioma_exit]
         if len(qualifying) != 1:
@@ -695,21 +684,12 @@ class ExitMachine:
             w.masks = {}                    # aborts contribute no masks
             w.probs = {}
 
-    def _eval_window(self, w: _WinState, frame_idx: int, mask, prob):
-        if w.state is not None:
-            return
+    def _eval_window(self, w: _WinState, frame_idx: int, stats, prob):
         spec = w.spec
-        # Seed gate (Design 3): a window is COMPLETELY inert for any frame
-        # before its own seed, so one episode session can host windows with
-        # different seed frames. No seed-area capture, no dark counting, no
-        # settle -- the window simply does not exist yet this frame.
-        if frame_idx < spec.seed_frame:
-            return
-        dark = mask is None or not bool(mask.any())
+        dark = stats is None
+        mask = None if dark else stats.mask
         if frame_idx == spec.seed_frame:
-            w.seed_area = 0 if dark else int(mask.sum())
-        if frame_idx < spec.entry_frame:
-            return                          # warm-up only (no settle evaluation)
+            w.seed_area = 0 if dark else stats.area
 
         # STALE is evaluated once, at the entry frame.
         if frame_idx == spec.entry_frame:
@@ -720,7 +700,7 @@ class ExitMachine:
                 return
 
         if not dark:
-            w.masks[frame_idx] = mask.astype(bool)
+            w.masks[frame_idx] = mask  # owned snapshot, shared across windows of this oid
             w.probs[frame_idx] = prob
 
         if dark:
@@ -735,7 +715,7 @@ class ExitMachine:
             return
 
         w.dark_streak = 0
-        area = int(mask.sum())
+        area = stats.area
         # Starve windows track a robot sliding behind an occluder: the mask
         # SHRINKS to a sliver by design, so area degradation is not an abort
         # signal for them (dark/edge/killed/settle still are).
@@ -743,9 +723,9 @@ class ExitMachine:
                 and spec.trigger != "starve"):
             self._close(w, "degraded", frame_idx)
             return
-        w.last_near_border = _near_border(mask, self.frame_hw, self.cfg.border_margin_px)
+        w.last_near_border = _box_near_border(stats.box, self.frame_hw, self.cfg.border_margin_px)
 
-        cand = self._settle_candidate(frame_idx, mask)
+        cand = self._settle_candidate(frame_idx, mask, area)
         if cand is None:
             w.settle_oid = None
             w.settle_streak = 0
@@ -783,14 +763,14 @@ class ExitMachine:
         if not frames:
             return
         n_boxes = max(1, int(self.cfg.velocity_deltas)) + 1
-        fb = [(f, _mask_bbox(w.masks[f])) for f in frames[-n_boxes:]]
+        fb = [(f, mask_to_box(w.masks[f])) for f in frames[-n_boxes:]]
         fb = [(f, b) for f, b in fb if b is not None]
         if not fb:
             return
         w.coast_seed_frame = fb[-1][0]
         w.coast_boxes = [b for _, b in fb]
 
-    def _check_killed(self, frame_idx: int, masks_by_oid):
+    def _check_killed(self, frame_idx: int, stats):
         """Two windows whose masks overlap (pixel-IoU >= mask_overlap_exit) for
         ``min_streak`` consecutive frames have collapsed onto one object -> both
         die as ``killed``."""
@@ -805,9 +785,9 @@ class ExitMachine:
         for i, wa in enumerate(active):
             for wb in active[i + 1:]:
                 key = (wa.spec.oid, wb.spec.oid)
-                ma = masks_by_oid.get(wa.spec.oid)
-                mb = masks_by_oid.get(wb.spec.oid)
-                if (ma is None or mb is None or not ma.any() or not mb.any()
+                ma = stats.get(wa.spec.oid)
+                mb = stats.get(wb.spec.oid)
+                if (ma is None or mb is None
                         or _pixel_iou(ma, mb) < self.cfg.mask_overlap_exit):
                     self._pair_streak[key] = 0
                     continue
@@ -823,11 +803,25 @@ class ExitMachine:
         """Feed one propagated frame. Returns True once every window is closed."""
         self._last_frame = frame_idx
         probs_by_oid = probs_by_oid or {}
+        stats = {}
         for w in self._wins:
-            self._eval_window(w, frame_idx,
-                              masks_by_oid.get(w.spec.oid),
-                              probs_by_oid.get(w.spec.oid))
-        self._check_killed(frame_idx, masks_by_oid)
+            if w.state is not None or frame_idx < w.spec.seed_frame:
+                continue
+            if frame_idx < w.spec.entry_frame:
+                if frame_idx == w.spec.seed_frame:
+                    mask = masks_by_oid.get(w.spec.oid)
+                    w.seed_area = int(np.count_nonzero(mask)) if mask is not None else 0
+                continue  # don't snapshot masks just to warm the predictor
+            oid = w.spec.oid
+            if oid not in stats:
+                mask = masks_by_oid.get(oid)
+                box = mask_to_box(mask) if mask is not None else None
+                # Never retain a view into the whole predictor output batch:
+                # it can be reused next frame and would pin all other masks.
+                stats[oid] = (_MaskStats(mask.astype(bool), box, int(np.count_nonzero(mask)))
+                              if box is not None else None)
+            self._eval_window(w, frame_idx, stats[oid], probs_by_oid.get(oid))
+        self._check_killed(frame_idx, stats)
         # window budget exhausted -> healthy END (starve windows may be
         # uncapped; the cross-episode SAM budget still bounds them).
         for w in self._wins:
@@ -1036,10 +1030,6 @@ def merge_selective_results(history, outcomes, cfg: SelectiveConfig):
     mask=None) instead of leaving it on raw TBD -- see :func:`_apply_kill_coast`.
     Off (the default) this is a no-op and the killed path is byte-identical.
     """
-    # mask_to_box lives in mask_tracker; import lazily so this module stays
-    # torch-free at import time (mask_tracker's pure helpers are torch-free, but
-    # a function-level import keeps that guarantee independent of that module).
-    from web.field.mask_tracker import mask_to_box
 
     results: dict[int, dict[int, dict]] = {}
     for f in sorted(history):

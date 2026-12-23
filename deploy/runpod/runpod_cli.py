@@ -1415,7 +1415,10 @@ def pod_job_command(*, video: str, match_key: str, event: str, label: str, confi
     background subshell that held ssh's stdout open, so ssh never returned
     (Nov 12 R0 launch hit the 120 s timeout)."""
     jobs_dir = shlex.quote(out.rsplit("/", 1)[0])   # quote() leaves plain paths unchanged
-    return (f"mkdir -p {jobs_dir} && cd {POD_APP} && setsid -f nohup .venv/bin/python "
+    # Local jobs inherit this opt-in. Forward only the literal flag across SSH;
+    # old pod drivers ignore it, and no private runner environment is copied.
+    profile_env = "RESONANCE_MATCH_PROFILE=1 " if os.getenv("RESONANCE_MATCH_PROFILE") == "1" else ""
+    return (f"mkdir -p {jobs_dir} && cd {POD_APP} && {profile_env}setsid -f nohup .venv/bin/python "
             f"deploy/runpod/pod_job.py --video {shlex.quote(video)} --match-key {shlex.quote(match_key)} "
             f"--event {shlex.quote(event)} --label {shlex.quote(label)} "
             f"--config-json {shlex.quote(json.dumps(config))} "

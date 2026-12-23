@@ -154,6 +154,7 @@ def _bare_job(name="job"):
     job.robot_embedder = None
     job.model = _FakeYolo()
     job.bumper_model = _FakeYolo()
+    job.corner_model = _FakeYolo()
     job.person_model = _FakeYolo()
     job._sam3_extra_trackers = [object()]
     return job

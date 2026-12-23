@@ -23,9 +23,12 @@ detect_fn shares the job's ``person_model``.
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from threading import Event
 from typing import Callable, Iterable, Iterator, Optional
+
+from web.batch_detect import AdaptiveBatch
 
 MISS = object()  # cache-miss sentinel (None is a legitimate OCR result)
 
@@ -104,6 +107,7 @@ class AnalysisPrefetcher:
             returning ``(main_det_fn, person_fn)``: ``main_det_fn(overhead)``
             -> the loop's ``detections``; ``person_fn(view_frame)`` -> list of
             person boxes. ``None`` (or a failing setup) = OCR only.
+        batch_size: above 1, GPU callables accept and return ordered lists.
         should_stop: optional poll (the job's STOP flag).
     """
 
@@ -111,6 +115,7 @@ class AnalysisPrefetcher:
                  overhead_height: int, views: list, ocr_frames: set,
                  ocr_fn: Optional[Callable] = None,
                  setup_gpu: Optional[Callable] = None,
+                 batch_size: int = 1,
                  should_stop: Optional[Callable[[], bool]] = None,
                  log: Callable[[str], None] = print):
         self._read_frames = read_frames
@@ -119,6 +124,8 @@ class AnalysisPrefetcher:
         self._ocr_frames = set(ocr_frames) if ocr_fn is not None else set()
         self._ocr_fn = ocr_fn
         self._setup_gpu = setup_gpu
+        self._batch_size = max(1, batch_size)
+        self._limits = [AdaptiveBatch(self._batch_size) for _ in range(2)]
         self._should_stop = should_stop
         self._log = log
         self._cancel = Event()
@@ -185,6 +192,39 @@ class AnalysisPrefetcher:
                 return False
         return False
 
+    def _process(self, frames, main_fn, person_fn):
+        # Ultralytics chooses letterbox padding from the shapes in a batch.
+        # Never combine different shapes, even on crop/segment transitions.
+        groups = defaultdict(list)
+        for num, frame in frames:
+            overhead = frame[:self._overhead_height]
+            if main_fn is not None:
+                groups[0, overhead.shape].append((num, overhead))
+            if person_fn is not None:
+                for name, extract, *window in self._views:
+                    if window and window[0] is not None and num >= window[0]:
+                        continue
+                    if len(window) > 1 and window[1] is not None and num < window[1]:
+                        continue
+                    crop = extract(frame)
+                    groups[1, crop.shape].append(((num, name), crop))
+        for (kind, _), entries in groups.items():
+            if self._stopping():
+                return
+            fn, cache = ((main_fn, self._main), (person_fn, self._person))[kind]
+            if self._batch_size == 1:
+                for key, image in entries:
+                    cache[key] = fn(image)
+            else:
+                results = self._limits[kind].run([im for _, im in entries], fn)
+                for (key, _), result in zip(entries, results):
+                    cache[key] = result
+        for num, frame in frames:
+            if num in self._ocr_frames:
+                for alliance in OCR_ALLIANCES:
+                    self._ocr[(num, alliance)] = self._ocr_fn(frame[:self._overhead_height], alliance)
+            self.frames_done += 1
+
     def run(self) -> None:
         """Blocking; run on a worker thread. Never raises: any failure just
         leaves the rest of the frames to the loop's inline path."""
@@ -199,27 +239,18 @@ class AnalysisPrefetcher:
                     self._log(f"  [stream] GPU prefetch setup failed ({e}); OCR only")
             if main_det_fn is None and person_fn is None and not self._ocr_frames:
                 return
+            frames = []
             for frame_num, frame in self._read_frames():
                 if self._stopping():
-                    break
+                    return
                 if frame_num <= self._loop_frame:
-                    continue  # the loop got here first
-                overhead = frame[:self._overhead_height]
-                if main_det_fn is not None:
-                    self._main[frame_num] = main_det_fn(overhead)
-                if person_fn is not None:
-                    for name, extract, *window in self._views:
-                        if window and window[0] is not None and frame_num >= window[0]:
-                            continue
-                        if (len(window) > 1 and window[1] is not None
-                                and frame_num < window[1]):
-                            continue   # camera_segments slice not active yet
-                        self._person[(frame_num, name)] = person_fn(extract(frame))
-                if frame_num in self._ocr_frames:
-                    for alliance in OCR_ALLIANCES:
-                        self._ocr[(frame_num, alliance)] = self._ocr_fn(
-                            overhead, alliance)
-                self.frames_done += 1
+                    continue
+                frames.append((frame_num, frame))
+                if len(frames) == self._batch_size:
+                    self._process(frames, main_det_fn, person_fn)
+                    frames.clear()
+            if frames and not self._stopping():
+                self._process(frames, main_det_fn, person_fn)
         except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
             self._log(f"  [stream] prefetch stopped early ({self.error}); "

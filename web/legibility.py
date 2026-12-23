@@ -23,10 +23,13 @@ SHARPNESS_NORMALIZER = 200.0   # ~typical Laplacian variance on a sharp bumper
 DILATE_PX = 5                  # how far to dilate the color mask to capture nearby text
 
 
+_KERNEL = np.ones((DILATE_PX, DILATE_PX), np.uint8)
+
+
 def _color_masks(hsv: np.ndarray):
-    red1 = cv2.inRange(hsv, np.array([0, 45, 40]), np.array([16, 255, 255]))
-    red2 = cv2.inRange(hsv, np.array([165, 45, 40]), np.array([180, 255, 255]))
-    blue = cv2.inRange(hsv, np.array([88, 45, 40]), np.array([140, 255, 255]))
+    red1 = cv2.inRange(hsv, (0, 45, 40), (16, 255, 255))
+    red2 = cv2.inRange(hsv, (165, 45, 40), (180, 255, 255))
+    blue = cv2.inRange(hsv, (88, 45, 40), (140, 255, 255))
     return red1 | red2, blue
 
 
@@ -42,16 +45,17 @@ def legibility_score(crop_bgr) -> float:
     hsv = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
     red_mask, blue_mask = _color_masks(hsv)
     total = float(h * w)
-    color_strength = max(cv2.countNonZero(red_mask), cv2.countNonZero(blue_mask)) / total
+    red, blue = cv2.countNonZero(red_mask), cv2.countNonZero(blue_mask)
+    color_strength = max(red, blue) / total
     if color_strength == 0.0:
         return 0.0
 
     # Dilate the dominant-color mask to include adjacent white text pixels.
-    color_mask = red_mask if cv2.countNonZero(red_mask) >= cv2.countNonZero(blue_mask) else blue_mask
-    band = cv2.dilate(color_mask, np.ones((DILATE_PX, DILATE_PX), np.uint8), iterations=1)
+    color_mask = red_mask if red >= blue else blue_mask
+    band = cv2.dilate(color_mask, _KERNEL, iterations=1)
     band_pixels = max(1, cv2.countNonZero(band))
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    white_in_band = cv2.countNonZero(((gray > WHITE_THRESHOLD).astype(np.uint8)) & (band > 0).astype(np.uint8))
+    white_in_band = cv2.countNonZero(cv2.compare(gray, WHITE_THRESHOLD, cv2.CMP_GT) & band)
     text_contrast = white_in_band / band_pixels
 
     sharpness = min(cv2.Laplacian(gray, cv2.CV_64F).var() / SHARPNESS_NORMALIZER, 1.0)

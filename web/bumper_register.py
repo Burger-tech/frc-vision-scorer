@@ -339,7 +339,7 @@ def ghost_weights(nat_anchor: np.ndarray, nat_aligned: list[np.ndarray], tau: fl
 def robust_merge(stack: list[np.ndarray], weights: list[np.ndarray]) -> np.ndarray:
     """Weighted mean of the output-grid stack; stack[0] is the anchor (weight
     1), ``weights`` are per-pixel maps on the output grid for stack[1:]."""
-    num = stack[0].astype(np.float32).copy()
+    num = stack[0].astype(np.float32, copy=True)
     den = np.ones(stack[0].shape[:2], np.float32)
     for x, wp in zip(stack[1:], weights):
         num += (wp[:, :, None] * x) if x.ndim == 3 else wp * x
@@ -358,14 +358,34 @@ def comb_ratio(img: np.ndarray, q: float = 0.98) -> float:
     noise does not). Local, because combing only shows where something moved
     between the two field times (often just the robot, or just the digits).
     ~0.4-0.7 on progressive content, > 1 where the woven fields disagree."""
+    r = _comb_map(img)
+    return 0.0 if r is None else float(np.quantile(r, q))
+
+
+def _comb_map(img):
     g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     g = cv2.blur(g.astype(np.float32), (5, 1))
     if g.shape[0] < 4:
-        return 0.0
+        return None
     c = np.abs(g[1:-1] - (g[:-2] + g[2:]) * 0.5)
     d = np.abs(g[:-2] - g[2:]) * 0.5
-    r = cv2.blur(c, (9, 9)) / (cv2.blur(d, (9, 9)) + 4.0)
-    return float(np.quantile(r, q))
+    return cv2.blur(c, (9, 9)) / (cv2.blur(d, (9, 9)) + 4.0)
+
+
+def is_combed(img: np.ndarray, threshold: float = 0.9) -> bool:
+    """Equivalent to comb_ratio(img) > threshold for native uint8 crops.
+
+    Count instead of sorting. Only when the 98th percentile sits at the
+    boundary do we need NumPy's exact interpolation and rounding.
+    """
+    r = _comb_map(img)
+    if r is None:
+        return 0.0 > threshold
+    rank = (r.size - 1) * 0.98
+    below = np.count_nonzero(r <= np.float64(threshold))
+    if abs(below - rank) <= 2:
+        return float(np.quantile(r, 0.98)) > threshold
+    return below < rank
 
 
 def near_frames(times: Sequence[float], anchor_idx: int, k: int) -> list[int]:
@@ -409,14 +429,14 @@ def deinterlace_crop(img: np.ndarray, comb_thr: float = 0.9, unsharp_amount: flo
     itself, untouched. Native resolution in and out (upscale afterwards)."""
     if img is None or img.ndim < 2 or img.shape[0] < 8 or img.shape[1] < 4:
         return img
-    if comb_ratio(img) <= comb_thr:
+    if not is_combed(img, comb_thr):
         return img
     # Same path the bench validated as --frames anchor: both fields ECC-aligned
     # and merged with anti-ghost weights (keeps both fields' rows), ~2-3 ms.
     # Fall back to the sharper single field if the merge fails.
     try:
         out, _ = register_and_fuse([img], 0, upscale=1, deinterlace="fields",
-                                   comb_thr=comb_thr)
+                                   comb_thr=comb_thr, report_comb=False)
         if out is not None and out.shape[:2] == img.shape[:2]:
             return out
     except Exception:
@@ -467,6 +487,7 @@ def register_and_fuse(
     unsharp_sigma: Optional[float] = None,
     sas_sigma: float = 0.25,
     target_h: int = 160,
+    report_comb: bool = True,
 ) -> tuple[np.ndarray, dict]:
     """Register ``frames`` (same-size native crops of one bumper; BGR uint8 or
     gray) to ``frames[anchor_idx]`` and fuse them into one image ``upscale``
@@ -509,7 +530,11 @@ def register_and_fuse(
 
     # ---- samples (whole frames or fields), from the frames nearest in time ----
     near = near_frames(times, anchor_idx, max_samples + 3)  # spares for the blur/match gates
-    combs = {i: comb_ratio(frames[i]) for i in near}
+    # The single-crop reader has already tested its fields. Don't scan them
+    # again just to populate a diagnostic it discards.
+    combs = {i: comb_ratio(frames[i]) for i in near} if deinterlace == "auto" else {}
+    if report_comb and anchor_idx not in combs:
+        combs[anchor_idx] = comb_ratio(frames[anchor_idx])
     split = deinterlace == "fields" or (
         deinterlace == "auto" and h >= 8 and max(combs.values()) > comb_thr)
     samples = []   # (frame idx, field or None, image, time)
@@ -550,7 +575,7 @@ def register_and_fuse(
     a_nat = anchor.astype(np.float32)
     a_nat_g = gray(a_nat)
     ident = np.eye(2, 3, dtype=np.float32)
-    a_up = to_grid(a_nat, ident)
+    a_up = a_nat if up == 1 else to_grid(a_nat, ident)
     used_k = [a_k]
     nat_stack = []      # aligned samples on the native grid (anchor excluded)
     nat_valid = []
@@ -592,6 +617,9 @@ def register_and_fuse(
         wts.append(float(min(1.0, max(0.1, rel_sh))))
 
     def up_stack():
+        if up == 1:
+            # Already cubic-warped onto the native grid, invalid pixels filled.
+            return [a_nat, *nat_stack]
         out = [a_up]
         for k, v, wp in zip(used_k[1:], nat_valid, warps_used[1:]):
             x = to_grid(samples[k][2].astype(np.float32), wp)
@@ -608,7 +636,7 @@ def register_and_fuse(
     elif fuse == "robust":
         gw = ghost_weights(a_nat, nat_stack, robust_tau)
         merge_w = [1.0] + [float((g * fw).mean()) for g, fw in zip(gw, wts[1:])]
-        gw_up = [cv2.resize(g * fw, (W, H), interpolation=cv2.INTER_LINEAR)
+        gw_up = [g * fw if up == 1 else cv2.resize(g * fw, (W, H), interpolation=cv2.INTER_LINEAR)
                  for g, fw in zip(gw, wts[1:])]
         out = robust_merge(up_stack(), gw_up)
     elif fuse == "median":
@@ -627,7 +655,7 @@ def register_and_fuse(
         if anchor.ndim == 2:
             out = out[:, :, 0]
     sig = unsharp_sigma if unsharp_sigma is not None else 0.5 * up
-    out = unsharp(out.astype(np.float32), sig, unsharp_amount)
+    out = unsharp(out.astype(np.float32, copy=False), sig, unsharp_amount)
     out = np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
     def sid(k):
@@ -642,7 +670,7 @@ def register_and_fuse(
         "ecc": {f"{samples[k][0]}.{samples[k][1]}": v for k, v in ecc_d.items()},
         "ncc": {f"{samples[k][0]}.{samples[k][1]}": v for k, v in ncc_d.items()},
         "merge_w": [round(x, 3) for x in merge_w] if merge_w else None,
-        "split_fields": split, "comb": round(combs[anchor_idx], 3),
+        "split_fields": split, "comb": round(combs[anchor_idx], 3) if report_comb else None,
         "fuse": fuse, "motion": motion, "upscale": up, "reg_scale": round(rs, 3),
         "ms": round((time.perf_counter() - t0) * 1000, 2),
     }

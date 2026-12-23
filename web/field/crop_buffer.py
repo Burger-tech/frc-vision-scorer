@@ -38,6 +38,7 @@ Pure: numpy only (no cv2 / torch / app imports).
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Iterable, Optional
@@ -182,11 +183,16 @@ class CropBuffer:
         for e in window:
             by_cam[e.cam].append(e.legibility)
 
+        # A right insertion point counts all scores <= this one, including
+        # ties, without rescanning the camera window for every candidate.
+        for vals in by_cam.values():
+            vals.sort()
+
         def rank(e: CropEntry) -> float:
             if e.legibility <= 0.0:
                 return 0.0
             vals = by_cam[e.cam]
-            return sum(1 for v in vals if v <= e.legibility) / len(vals)
+            return bisect_right(vals, e.legibility) / len(vals)
 
         def key(e: CropEntry):
             return (rank(e), e.area, e.frame)

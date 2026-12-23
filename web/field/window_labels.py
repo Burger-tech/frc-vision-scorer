@@ -16,7 +16,9 @@ import math
 import random
 import statistics
 import time
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -838,6 +840,7 @@ class Params:
     # fill (colour-gated roster elimination, RANK_ELIM).
     eliminate: bool = False
     cancelled: bool = False                    # a user stop: aborts at the next check, never partial
+    crop_workers: int = 1                      # CPU image prep only; reader requests stay ordered
 
 
 READERS = ("jev", "student", "student_only")
@@ -928,8 +931,13 @@ def run_window_labels(frames: list, video_path, cal, session, params: Params, *,
             reader = params.reader
             stats["student"]["model"] = getattr(stu, "model_key", None)
     try:
-        out = _run_stage(frames, video_path, cal, session, params, frame_source, clock, stats,
-                         reader, stu)
+        # One pool for the video pass and JPEG payloads. No GPU or session
+        # calls on these threads. The serial path needs no extra threads.
+        workers = params.crop_workers
+        with (ThreadPoolExecutor(workers, thread_name_prefix="label-crop")
+              if workers > 1 else nullcontext()) as pool:
+            out = _run_stage(frames, video_path, cal, session, params, frame_source, clock, stats,
+                             reader, stu, pool)
     except StageAbort as e:
         stats["aborted"] = str(e)
         out = None
@@ -971,7 +979,7 @@ def _check(params: Params, clock, where: str) -> None:
 
 
 def _ask_batched(session, specs: list, build, question: str, params: Params, clock,
-                 stats: dict, where: str, partial_ok: bool = False) -> list:
+                 stats: dict, where: str, partial_ok: bool = False, pool=None) -> list:
     """Send ``specs`` in batches of REQUEST_BATCH, checking the deadline and
     the session before each. Returns one result per spec (probs dict or
     None). Aborts when more than MAX_ERROR_FRACTION of the pass failed (checked
@@ -993,7 +1001,16 @@ def _ask_batched(session, specs: list, build, question: str, params: Params, clo
         if not session.available:
             raise StageAbort(f"reader unavailable: {session.disabled_reason}")
         batch = specs[start:start + REQUEST_BATCH]
-        answers = session.ask([build(s) for s in batch], question)
+        # map preserves the positional association between answers and specs.
+        # Don't prepare future batches: a reader error or deadline may stop us.
+        started = time.perf_counter()
+        payloads = list(pool.map(build, batch)) if pool else [build(s) for s in batch]
+        if pool:
+            stats["payload_s"] = stats.get("payload_s", 0.0) + time.perf_counter() - started
+        if params.cancelled:
+            raise StageAbort(f"cancelled {where}")
+        answers = session.ask(payloads, question)
+        del payloads
         if not session.available:                # latched off (401/403) mid-batch
             stats["request_errors"] += errors + sum(1 for r in answers if "probs" not in r)
             raise StageAbort(f"reader unavailable: {session.disabled_reason}")
@@ -1064,7 +1081,7 @@ def _wide_p(requests: dict, calls: dict) -> dict:
 
 
 def _digit_pass(frames, windows, tiles, params, session, digit_item, clock, stats,
-                reader: str = "jev", sent: Optional[list] = None) -> dict:
+                reader: str = "jev", sent: Optional[list] = None, pool=None) -> dict:
     """Digit calls for every window with tiles. A window's calls come from
     ``params.digit_calls`` when its fingerprint matches and the call count
     fits (cached failures stay failures); every other window is requested.
@@ -1099,7 +1116,7 @@ def _digit_pass(frames, windows, tiles, params, session, digit_item, clock, stat
     if sent is not None:
         sent.append(len(specs))
     answers = _ask_batched(session, specs, digit_item, "team", params, clock, stats,
-                           "in the digit pass")
+                           "in the digit pass", pool=pool)
     for (wid, _kind, _k), probs in zip(specs, answers):
         calls.setdefault(wid, []).append(probs)
     calls = {wid: calls[wid] for wid in requests}           # window order
@@ -1250,7 +1267,7 @@ class _StudentPass:
 
 
 def _student_digit_calls(frames, windows, tiles, params, session, digit_item, clock, stats,
-                         reader: str, s1: dict, s1_colours: Optional[dict] = None) -> dict:
+                         reader: str, s1: dict, s1_colours: Optional[dict] = None, pool=None) -> dict:
     """The digit pass for reader "student" / "student_only": S1's calls
     name a window when digit_decision accepts them; "student" sends Jev the
     usual requests for every other window. Same cache shape as _digit_pass
@@ -1266,7 +1283,7 @@ def _student_digit_calls(frames, windows, tiles, params, session, digit_item, cl
     if reader == "student":
         rest = [w for w in windows if w.wid not in decided and tiles.get(w.wid)]
         jdc = _digit_pass(frames, rest, tiles, params, session, digit_item, clock, stats,
-                          reader, sent)
+                          reader, sent, pool)
     calls, sources, wide_p = {}, {}, {}
     for w in windows:
         if not tiles.get(w.wid):
@@ -1293,7 +1310,7 @@ def _student_digit_calls(frames, windows, tiles, params, session, digit_item, cl
 
 
 def _run_stage(frames, video_path, cal, session, params, frame_source, clock, stats,
-               reader: str = "jev", stu=None) -> dict:
+               reader: str = "jev", stu=None, pool=None) -> dict:
     from web import jev_reader
     from web.field import window_crops as crops
 
@@ -1332,21 +1349,46 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
     tiles: dict = {}                                 # wid -> {k: tile}
     spass = _StudentPass(stu, params.deinterlace, stats["student"]) if reader != "jev" else None
     source = (frame_source or crops.iter_view_frames)(video_path, list(want), params.view)
+    pending = deque()
+
+    def keep(wid, k, result):
+        tile, _, fired = result
+        tiles.setdefault(wid, {})[k] = tile
+        stats["tiles"] += 1
+        if fired:
+            stats["tiles_deinterlaced"] += 1
+
+    def drain_one():
+        wid, k, future = pending.popleft()
+        keep(wid, k, future.result())
+
+    started = time.perf_counter()
     try:
         for n, (frame_num, img) in enumerate(source, 1):
-            for wid, k, u, v, side in want.get(frame_num, ()):
-                tile, _, fired = crops.wide_tile(img, u, v, side, params.deinterlace)
-                tiles.setdefault(wid, {})[k] = tile
-                stats["tiles"] += 1
-                if fired:
-                    stats["tiles_deinterlaced"] += 1
+            samples = want.get(frame_num, ())
+            for wid, k, u, v, side in samples:
+                if pool is None:
+                    keep(wid, k, crops.wide_tile(img, u, v, side, params.deinterlace))
+                else:
+                    # Each queued tile may pin a full decoded source frame.
+                    # Drain in input order to keep the serial tile ordering.
+                    if len(pending) >= 2 * params.crop_workers:
+                        drain_one()
+                    pending.append((wid, k, pool.submit(crops.wide_tile, img, u, v, side,
+                                                         params.deinterlace)))
             if spass is not None:
-                spass.add(img, want.get(frame_num, ()))
-            if n % 50 == 0:
+                spass.add(img, samples)
+            if n % 50 == 0 or params.cancelled:
                 _check(params, clock, "during the video pass")
+        while pending:
+            drain_one()
     finally:
-        if hasattr(source, "close"):             # release the video capture promptly
+        for _, _, future in pending:
+            future.cancel()
+        if hasattr(source, "close"):
             source.close()
+        if pool:
+            stats["video_s"] = round(time.perf_counter() - started, 3)
     if not tiles:
         raise StageAbort("no frames decoded from the source video")
     _check(params, clock, "after the video pass")
@@ -1361,12 +1403,12 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
                                                    red, blue)
 
     if reader == "jev":
-        dc = _digit_pass(frames, windows, tiles, params, session, digit_item, clock, stats)
+        dc = _digit_pass(frames, windows, tiles, params, session, digit_item, clock, stats, pool=pool)
     else:
         s1 = spass.calls(tiles, red, blue)
         _check(params, clock, "after the student pass")
         dc = _student_digit_calls(frames, windows, tiles, params, session, digit_item, clock,
-                                  stats, reader, s1, spass.tile_colours(tiles))
+                                  stats, reader, s1, spass.tile_colours(tiles), pool)
     calls, wide_p = dc["calls"], dc["wide_p"]
     digit = {}
     for wid, c in calls.items():
@@ -1420,7 +1462,7 @@ def _run_stage(frames, video_path, cal, session, params, frame_source, clock, st
             continue
         try:
             answered = _ask_batched(session, todo, lineup_item, "who", params, clock, stats,
-                                    "in the lineup pass", partial_ok=True)
+                                    "in the lineup pass", partial_ok=True, pool=pool)
         except StageAbort as e:
             if params.cancelled:
                 raise
