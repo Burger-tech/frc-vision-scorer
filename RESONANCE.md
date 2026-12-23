@@ -41,8 +41,16 @@ uses the original job config.
   detection and the Kalman fallback's main robot detector still run.
 - `analysis_batch=4` batches the analysis prefetch detectors by model and image
   shape and groups full-resolution S4 crops across cameras before fusion. This is
-  separate from `phase_a_batch=16`. To compare with the previous pipeline, submit
+  separate from `phase_a_batch=16`. It also allows up to four CPU workers for
+  final-label crops and JPEG preparation, respecting the CPU quota. The worker
+  pool never makes requests: reader call counts, batch sizes and order stay the
+  same. `window_labels.video_s` measures the video pass and `window_labels.payload_s`
+  the time preparing requests when pooled. To disable these opt-ins, submit
   `analysis_batch=1` and `resonance_tracking_only=false` in the job config.
+- S4 writes normalized RGB planes directly into the input batch. Bumper reads
+  reuse the aligned native image instead of warping it twice. With the optional
+  Clef multi-frame reader, raw legibility still decides which crops to use; only
+  selected crops are deinterlaced, on the read worker instead of the frame loop.
 - The Phase A sweep reads at most one extra block of JPEGs while inferring. Models
   reduce their own batch sizes on memory pressure. A terminal detector failure
   warns and retries the view using uniform tracking. A missing export stops the job

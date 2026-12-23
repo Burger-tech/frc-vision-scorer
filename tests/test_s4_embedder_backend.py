@@ -100,6 +100,18 @@ def test_letterbox_matches_training_preprocess():
     assert S4.letterbox(np.zeros((0, 0, 3), np.uint8)).shape == (3, 224, 224)
 
 
+def test_s4_batch_uses_training_pixels_for_odd_padding_and_strided_crops():
+    from scripts.teacher.students import features as F
+    rng = np.random.default_rng(9068)
+    img = rng.integers(0, 256, (340, 320, 3), dtype=np.uint8)
+    crops = [img[7:116, 100:202], img[1:321, 2:197], img[::2, ::2], img[:0]]
+    out = np.empty((len(crops), 3, 256, 256), np.float32)
+    for crop, dst in zip(crops, out):
+        S4._letterbox_into(crop, dst)
+    ref = np.stack([F.preprocess(c, "letterbox", 256) for c in crops])
+    np.testing.assert_array_equal(out, ref)
+
+
 def test_field_deinterlace_only_on_combing():
     rng = np.random.default_rng(1)
     flat = np.full((40, 40, 3), 120, np.uint8)

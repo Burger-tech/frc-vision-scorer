@@ -1845,7 +1845,7 @@ def _resolve_crop(crop):
     return crop() if callable(crop) else crop
 
 
-def _band_crop_for_buffer(src, deinterlace: bool = False):
+def _band_crop_for_buffer(src):
     """(raw band crop, legibility) from a _LazyCrop ``src`` — the same pixels
     _bumper_crop_b64 would encode, BEFORE its upscale/JPEG — or None for a
     degenerate box. The crop is a view into the frame; CropBuffer.push copies
@@ -1865,10 +1865,8 @@ def _band_crop_for_buffer(src, deinterlace: bool = False):
         crop = frame[y1:y2, x1:x2]
     if crop.size == 0:
         return None
-    score = legibility_score(crop)
-    if deinterlace:
-        crop = deinterlace_crop(crop)   # bumper_deinterlace; after the legibility score
-    return crop, score
+    # Rank the raw pixels. Only the few selected crops need field registration.
+    return crop, legibility_score(crop)
 
 
 def _encode_band_crop_b64(crop) -> Optional[str]:
@@ -1886,7 +1884,7 @@ def _encode_band_crop_b64(crop) -> Optional[str]:
     return base64.b64encode(buf).decode('utf-8')
 
 
-def _clef_mf_encode_plan(items: list, metas: list, fps: float):
+def _clef_mf_encode_plan(items: list, metas: list, fps: float, *, deinterlace=False):
     """Worker-thread step of a multi-frame read (InferenceJob.
     _plan_clef_multiframe): each planned item is the newest crop string
     (single read, untouched) or [newest_b64, raw_crop, ...]. Encodes the raw
@@ -1902,7 +1900,7 @@ def _clef_mf_encode_plan(items: list, metas: list, fps: float):
         frames = list((meta or {}).get("frames") or [])
         keep_b64, keep_frames = [item[0]], frames[:1]
         for k, raw in enumerate(item[1:], start=1):
-            b64 = _encode_band_crop_b64(raw)
+            b64 = _encode_band_crop_b64(deinterlace_crop(raw) if deinterlace else raw)
             if b64:
                 keep_b64.append(b64)
                 if k < len(frames):
@@ -4397,8 +4395,7 @@ class InferenceJob:
                         miss = vote_ray_cross_m(center, cam_pos, obs.detection.pos)
                         if miss is not None and miss > cfg.vote_ray_cross_m:
                             continue
-                cut = _band_crop_for_buffer(
-                    src, bool(getattr(cfg, "bumper_deinterlace", False)))
+                cut = _band_crop_for_buffer(src)
                 if cut is not None:
                     crops.append((cam, cut[0], cut[1]))
             if crops:
@@ -5277,7 +5274,9 @@ class InferenceJob:
 
                 def _mf_read():
                     # Encode the buffered earlier crops off the event loop.
-                    items, metas = _clef_mf_encode_plan(_mf_items, _mf_metas, _mf_fps)
+                    items, metas = _clef_mf_encode_plan(
+                        _mf_items, _mf_metas, _mf_fps,
+                        deinterlace=getattr(self.config, "bumper_deinterlace", False))
                     return _vision_read_bumpers(
                         items, self.match_teams, self.match_blue_teams, self.match_red_teams,
                         expected_alliances=expected,
@@ -10338,7 +10337,12 @@ class InferenceJob:
                 except Exception:
                     pass
                 await judge_lifecycle.ensure_started(should_stop=lambda: getattr(self, "_stopped", False))
+            from web.cpu_budget import effective_cpu_count
+            # Respect the same serial rollback as analysis prefetch. Leave CPU
+            # room for the video decoder and any local reader.
+            crop_workers = min(4, getattr(cfg, "analysis_batch", 1), max(1, effective_cpu_count() - 1))
             params = wl.Params(
+                crop_workers=crop_workers,
                 fps=float(getattr(self, "video_fps", 0) or 0),
                 red=red,
                 blue=blue,
@@ -10425,7 +10429,7 @@ class InferenceJob:
                          borrow_fetch_error=fetch_error)
         stats["seconds"] = round(time.perf_counter() - t0, 2)
         summary["window_labels"] = stats
-        for k in ("requests", "input_tokens", "cost_cents", "seconds", "digit_named",
+        for k in ("requests", "input_tokens", "cost_cents", "seconds", "video_s", "payload_s", "digit_named",
                   "lineup_named", "unlabelled", "fill_frames", "fill_windows",
                   "elim_frames", "elim_chains"):
             if isinstance(stats.get(k), (int, float)):

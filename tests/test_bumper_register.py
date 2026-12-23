@@ -9,6 +9,7 @@ import pytest
 
 from web.bumper_register import (
     comb_ratio,
+    is_combed,
     deinterlace_crop,
     psnr,
     register_and_fuse,
@@ -179,6 +180,15 @@ def test_comb_ratio_separates_interlaced_from_progressive():
     prog = _degrade(0, 0, rng, noise=2)
     assert comb_ratio(prog) < 0.9          # the auto threshold
     assert comb_ratio(_woven(2.5, rng)) > 1.2
+
+
+def test_comb_threshold_matches_quantile_including_interpolation_and_ties():
+    rng = np.random.default_rng(9068)
+    for crop in [np.zeros((32, 40), np.uint8), _woven(2.5, rng),
+                 rng.integers(0, 256, (121, 87, 3), dtype=np.uint8)]:
+        score = comb_ratio(crop)
+        for threshold in (0.9, score, np.nextafter(score, -np.inf), np.nextafter(score, np.inf)):
+            assert is_combed(crop, threshold) == (score > threshold)
 
 
 def test_split_fields_geometry():

@@ -40,6 +40,10 @@ POOLS = ("cls", "cls_attn", "cls_parts")
 HEADS = ("mlp", "bnneck", "linear")
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
+# All 256 possible channel values, evaluated once with the training transform's
+# exact float32 arithmetic. Tables are RGB; input images stay BGR until lookup.
+_PAD_BGR = tuple(int(v) for v in (MEAN[::-1] * 255).round())
+_NORMALIZE = np.ascontiguousarray(((np.arange(256, dtype=np.float32)[:, None] / 255.0 - MEAN) / STD).T)
 MIN_CROP_PX = 10          # same floor as web.embedder: smaller boxes yield no embedding
 COMB_THR = 0.9            # web.bumper_register.deinterlace_crop's comb gate
 
@@ -58,19 +62,25 @@ def pad_box(box: Sequence[float], frac: float, w: int, h: int) -> Tuple[int, int
 def letterbox(crop_bgr: np.ndarray, size: int = SIZE) -> np.ndarray:
     """BGR uint8 crop -> normalised CHW float32 (mean-grey letterbox to ``size``).
     Identical to ``scripts.teacher.students.features.preprocess(.., "letterbox")``."""
+    out = np.empty((3, size, size), np.float32)
+    _letterbox_into(crop_bgr, out)
+    return out
+
+
+def _letterbox_into(crop_bgr, out):
+    size = out.shape[-1]
     if crop_bgr is None or crop_bgr.size == 0:
-        crop_bgr = np.zeros((size, size, 3), np.uint8)
-    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    h, w = rgb.shape[:2]
+        out[:] = _NORMALIZE[:, 0, None, None]
+        return
+    h, w = crop_bgr.shape[:2]
     s = max(h, w)
-    canvas = np.empty((s, s, 3), np.uint8)
-    canvas[:] = (MEAN * 255).round().astype(np.uint8)
-    y0, x0 = (s - h) // 2, (s - w) // 2
-    canvas[y0:y0 + h, x0:x0 + w] = rgb
+    top, left = (s - h) // 2, (s - w) // 2
+    canvas = cv2.copyMakeBorder(crop_bgr.astype(np.uint8, copy=False), top, s - h - top, left, s - w - left,
+                                cv2.BORDER_CONSTANT | cv2.BORDER_ISOLATED, value=_PAD_BGR)
     interp = cv2.INTER_CUBIC if s < size else cv2.INTER_AREA
     img = cv2.resize(canvas, (size, size), interpolation=interp)
-    x = (img.astype(np.float32) / 255.0 - MEAN) / STD
-    return np.ascontiguousarray(x.transpose(2, 0, 1))
+    for i, channel in enumerate(reversed(cv2.split(img))):
+        cv2.LUT(channel, _NORMALIZE[i], dst=out[i])
 
 
 def field_deinterlace(crop_bgr: np.ndarray, comb_thr: float = COMB_THR) -> np.ndarray:
@@ -78,8 +88,8 @@ def field_deinterlace(crop_bgr: np.ndarray, comb_thr: float = COMB_THR) -> np.nd
     height (the harvester's detection-side rule); otherwise return the crop unchanged."""
     if crop_bgr is None or crop_bgr.ndim < 2 or crop_bgr.shape[0] < 8 or crop_bgr.shape[1] < 4:
         return crop_bgr
-    from web.bumper_register import comb_ratio
-    if comb_ratio(crop_bgr) <= comb_thr:
+    from web.bumper_register import is_combed
+    if not is_combed(crop_bgr, comb_thr):
         return crop_bgr
     h, w = crop_bgr.shape[:2]
     return cv2.resize(crop_bgr[::2], (w, h), interpolation=cv2.INTER_LINEAR)
@@ -250,7 +260,9 @@ class S4Embedder:
     def embed_crops(self, crops_bgr: Sequence[np.ndarray], batch: int = 64) -> np.ndarray:
         torch = self.torch
         def forward(block):
-            x = np.stack([letterbox(c, self.size) for c in block])
+            x = np.empty((len(block), 3, self.size, self.size), np.float32)
+            for crop, dst in zip(block, x):
+                _letterbox_into(crop, dst)
             x = torch.from_numpy(x).to(self.device, torch.float16 if self.half else torch.float32)
             with torch.inference_mode():
                 return self.net(x).float().cpu().numpy()
